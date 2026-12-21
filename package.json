@@ -1,10 +1,10 @@
 {
   "name": "claudetop",
   "productName": "claudetop",
-  "version": "0.10.1",
-  "description": "A little Claude that lives at the bottom of your screen and shows what Claude Code is up to",
-  "author": "potata",
-  "repository": "github:benceandrastoth-ply/claudetop",
+  "version": "0.10.2",
+  "description": "A little pixel Claude that lives on your screen edges and shows what your AI agents are up to",
+  "author": "abduasii",
+  "repository": "github:abduasii/claudetop",
   "license": "MIT",
   "main": "src/main.js",
   "private": true,
@@ -58,7 +58,7 @@
       "icon": "assets/icon.png",
       "category": "Utility",
       "synopsis": "A tiny Claude for your taskbar",
-      "maintainer": "potata <benceandrastoth-ply@users.noreply.github.com>",
+      "maintainer": "abduasii <abduasii@users.noreply.github.com>",
       "executableArgs": ["--no-sandbox"],
       "artifactName": "claudetop-${version}-${arch}.${ext}"
     },

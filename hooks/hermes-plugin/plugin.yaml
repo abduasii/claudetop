@@ -1,0 +1,16 @@
+name: claudetop
+version: "0.1.0"
+description: "Reports Hermes Agent session activity to claudetop."
+author: "claudetop"
+provides_hooks:
+  - on_session_open
+  - on_session_start
+  - pre_llm_call
+  - pre_tool_call
+  - post_tool_call
+  - on_human_input_request
+  - on_human_input_resolved
+  - api_request_error
+  - agent_loop_stopped
+  - on_session_end
+  - on_session_delete

@@ -28,10 +28,10 @@
     Pop $DesktopCheckbox
     ${NSD_Check} $DesktopCheckbox
 
-    ${NSD_CreateCheckbox} 0 20u 100% 12u "&Connect to Claude Code (adds hooks to ~/.claude/settings.json)"
+    ${NSD_CreateCheckbox} 0 20u 100% 12u "&Connect to AI agents (Claude Code, Antigravity, Qwen, DSH, Hermes, Bionic)"
     Pop $HooksCheckbox
     ${NSD_Check} $HooksCheckbox
-    ${NSD_CreateLabel} 12u 34u 95% 20u "Lets the little Claude know when Claude Code is working, done or out of credits. You can turn this off later from its right-click menu."
+    ${NSD_CreateLabel} 12u 34u 95% 20u "Lets the little Claude see when your AI agents are working, done or out of credits. You can change this later from its right-click menu."
     Pop $0
 
     ${NSD_CreateCheckbox} 0 62u 100% 12u "Start claudetop when &Windows starts"

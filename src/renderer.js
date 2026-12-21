@@ -9,17 +9,36 @@ const DONE_MAX_MS = 60 * 60 * 1000; // never keep shouting "done" about somethin
 const WORKING_STALE_MS = 20 * 60 * 1000; // no hook activity for this long = probably dead
 const WAITING_STALE_MS = 30 * 60 * 1000;
 
-// Programs that can host a Claude Code session window.
+// Programs that can host a supported AI coding agent session window.
 const HOSTS = new Set([
   'windowsterminal', 'openconsole', 'conhost', 'cmd', 'powershell', 'pwsh', 'code', 'code - insiders',
   'cursor', 'windsurf', 'wezterm-gui', 'alacritty', 'hyper', 'tabby', 'mintty', 'warp', 'ghostty',
   'idea64', 'pycharm64', 'webstorm64', 'rider64', 'goland64', 'claude',
+  'antigravity', 'agy', 'deepseek harness', 'qwen', 'hermes', 'bionic',
   // Linux (process names are cut to 15 characters there)
   'gnome-terminal-', 'gnome-terminal', 'kgx', 'ptyxis', 'konsole', 'kitty', 'xterm', 'tilix', 'terminator',
   'xfce4-terminal', 'mate-terminal', 'lxterminal', 'qterminal', 'foot', 'rio', 'blackbox', 'code-oss', 'zed',
 ]);
 // Claude Code titles its tab "<status glyph> <topic>", e.g. "✳ Fix login" or "◑ Refactor".
 const CLAUDE_TITLE = /^[^\p{L}\p{N}\s]\s|claude/iu;
+const AGENT_NAMES = {
+  claude: 'Claude Code',
+  antigravity: 'Antigravity',
+  qwen: 'Qwen Code',
+  dsh: 'DeepSeek Harness',
+  hermes: 'Hermes',
+  bionic: 'Bionic',
+};
+const AGENT_FOCUS_RE = {
+  antigravity: { proc: /^(antigravity|agy)$/, title: /antigravity|agy/i },
+  dsh: { proc: /^deepseek\s*harness$/, title: /deepseek|\bdsh\b/i },
+  bionic: { proc: /^bionic$/, title: /bionic/i },
+  qwen: { proc: /^qwen$/, title: /qwen/i },
+  hermes: { proc: /^hermes$/, title: /hermes/i },
+};
+function agentLabel(s) {
+  return AGENT_NAMES[s && s.agent] || 'Claude Code';
+}
 
 const el = document.getElementById('claude');
 const sprite = document.getElementById('sprite');
@@ -35,7 +54,9 @@ let media = { playing: false, app: '', artist: '', title: '' };
 // Apps whose playback counts as music in "Music apps only" mode (matched on Windows' app id).
 // (cinhimbnkkaeohfgghhklpknlkffjgod is the YouTube Music app installed from Chrome/Edge.)
 const MUSIC_APPS =
-  /spotify|applemusic|itunes|zunemusic|deezer|tidal|amazonmusic|youtube-?music|cinhimbnkkaeohfgghhklpknlkffjgod|soundcloud|pandora|qobuz|foobar|musicbee|aimp|winamp|vlc|audacious|plexamp|tauon/i;
+  /spotify|applemusic|itunes|zunemusic|deezer|tidal|amazonmusic|youtube-?music|cinhimbnkkaeohfgghhklpknlkffjgod|soundcloud|pandora|qobuz|foobar|musicbee|aimp|winamp|audacious|plexamp|tauon/i;
+const FLEX_MEDIA_APPS = /\b(vlc|wmplayer)\b/i;
+const AUDIO_EXT_RE = /\.(mp3|flac|wav|ogg|opus|aac|m4a|wma|aiff|alac)\b/i;
 const finished = new Map(); // session id -> { at, since, focusedAtFinish, seenAt }
 
 const walker = {
@@ -48,6 +69,11 @@ const walker = {
   rot: 0, // degrees: upside down from the ceiling, spinning while falling
   level: 0, // height of whatever Claude stands on (a floor or a window's top), like ground
   on: null, // the window Claude stands on, or null on the floor
+  edge: 0, // 0=bottom, 1=right, 2=top, 3=left when spiderWalk is enabled
+  y: null, // center height from window bottom on edges 1..3
+  edgeTarget: null, // { edge, pos }
+  spiderRot: 0, // sprite rotation angle around (48, 30) for four-edge spider walk
+  corner: null, // smooth corner turn tween
 };
 let burrowing = false; // clip Claude at the floor line, so it disappears into the ground
 
@@ -68,8 +94,11 @@ function isFocused(s) {
   });
   if (chain.some((p) => p.pid === focus.pid)) return true;
   // The terminal window often isn't an ancestor (e.g. Windows Terminal adopting a console
-  // started from Explorer), so fall back to "a terminal showing a Claude Code tab".
-  return HOSTS.has(baseName(focus.name)) && CLAUDE_TITLE.test(focus.title);
+  // started from Explorer), so fall back to a matching host window or tab title for that agent.
+  const fn = baseName(focus.name);
+  const af = AGENT_FOCUS_RE[s.agent];
+  if (af) return af.proc.test(fn) || (HOSTS.has(fn) && af.title.test(focus.title));
+  return fn === 'claude' || (HOSTS.has(fn) && CLAUDE_TITLE.test(focus.title));
 }
 
 // Has the user had their look at this finished session?
@@ -258,7 +287,8 @@ function showBanner() {
   hideBanner();
   banner = document.createElement('div');
   banner.className = 'objective';
-  banner.innerHTML = '<span class="obj-head">Objective complete</span><span class="obj-next">Return to Claude Code</span>';
+  const lead = leadSession();
+  banner.innerHTML = `<span class="obj-head">Objective complete</span><span class="obj-next">Return to ${escapeHtml(agentLabel(lead))}</span>`;
   fx.appendChild(banner);
   placeBanner();
 }
@@ -386,9 +416,15 @@ let cryLine = null;
 let lastCry = -Infinity;
 let lastAi = null;
 
+function isConnectedAgent(id) {
+  return (config.connectedAgents || []).includes(id) || sessions.some((s) => s.agent === id);
+}
+
 function otherAi(f) {
   const name = baseName(f.name || '');
   const browser = BROWSER_NAMES.some((b) => name.startsWith(b));
+  // Don't cry when using a local desktop agent connected to claudetop.
+  if (!browser && /^deepseek\s*harness$/.test(name) && isConnectedAgent('dsh')) return null;
   const text = browser ? f.title : AI_APPS.test(name) ? `${name} ${f.title}` : '';
   if (!text) return null;
   const hit = OTHER_AIS.find(([re]) => re.test(text));
@@ -407,6 +443,7 @@ function checkJealous() {
 }
 
 async function cry(ai) {
+  if (walker.edge !== 0) leaveWall(true);
   crying = true;
   lastCry = performance.now();
   walker.target = null;
@@ -433,7 +470,13 @@ async function cry(ai) {
 let dancing = false;
 
 // YouTube Music in a browser looks like any video to Windows, except that it reports an album.
-const isMusicMedia = () => MUSIC_APPS.test(media.app) || !!media.album;
+const isMusicMedia = () => {
+  if (media.type === 'Video' && !AUDIO_EXT_RE.test(media.title || '')) return false;
+  if (FLEX_MEDIA_APPS.test(media.app || '')) {
+    return media.type === 'Music' || !!media.album || AUDIO_EXT_RE.test(media.title || '');
+  }
+  return MUSIC_APPS.test(media.app) || !!media.album;
+};
 
 function musicPlaying() {
   if (!media.playing || config.dance === 'off') return false;
@@ -480,6 +523,7 @@ function updateTv() {
 }
 
 function startTv() {
+  if (walker.edge !== 0) leaveWall(true);
   // Put the TV beside Claude and sit down facing it. Prefer the side with more desktop
   // beyond it, so a kick sends it flying across every screen.
   const { min, max } = walkRange();
@@ -562,7 +606,6 @@ function updateDance() {
   if (want === dancing) return;
   dancing = want;
   el.classList.toggle('dancing', want);
-  walker.target = null;
 }
 
 // ---------- lock-in moves ----------
@@ -1653,10 +1696,10 @@ function leadSession(now = Date.now()) {
 // While working, Claude holds something that matches the tool Claude Code is using. A long task
 // gets a coffee after 10 minutes and a sleeping bag after 30.
 const TOOL_PROPS = [
-  [/^(Grep|Glob|LS|WebSearch|WebFetch|ToolSearch)$/, 'magnifier'],
-  [/^(Edit|Write|MultiEdit|NotebookEdit)$/, 'pencil'],
-  [/^(Bash|BashOutput|PowerShell|KillShell|KillBash)$/, 'terminal'],
-  [/^Read$/, 'book'],
+  [/^(Grep|Glob|LS|WebSearch|WebFetch|ToolSearch|grep_search|find_by_name|list_dir|list_directory|search_files|search_web|web_search|web_fetch|web_extract|read_url_content|search_marketplace|view_images|request_readonly_access|grep|glob|ls)$/i, 'magnifier'],
+  [/^(Edit|Write|MultiEdit|NotebookEdit|edit_file|write_file|write_to_file|replace_file_content|multi_replace_file_content|replace_file|replace|patch|edit|write|multiedit)$/i, 'pencil'],
+  [/^(Bash|BashOutput|PowerShell|KillShell|KillBash|run_command|run_shell_command|command_status|send_command_input|shell_command|run_python|terminal|shell|bash|pwsh|execute_code)$/i, 'terminal'],
+  [/^(Read|read_file|read_file_lines|view_file|view_file_outline|view_code_item|open_file_in_side_editor|read)$/i, 'book'],
 ];
 const PROPS = ['magnifier', 'pencil', 'terminal', 'book', 'coffee'];
 const COFFEE_MS = 10 * 60 * 1000;
@@ -1957,7 +2000,7 @@ function updateGame(now = performance.now()) {
     const cx = walker.x + WIDTH / 2;
     hide = cx >= left && cx < right;
     play =
-      !hide && !game.browser && ['resting', 'working', 'done', 'recharged'].includes(state) &&
+      !hide && !game.browser && !game.videoApp && ['resting', 'working', 'done', 'recharged'].includes(state) &&
       !panicking && !scene && !puppet && !crying;
   }
   if (hide !== hiddenForGame) {
@@ -1966,6 +2009,7 @@ function updateGame(now = performance.now()) {
   }
   if (play !== gaming) {
     gaming = play;
+    if (play && walker.edge !== 0) leaveWall(true);
     el.classList.toggle('gaming', play);
     walker.target = null;
     nextGameLine = now + 4000;
@@ -2047,7 +2091,7 @@ function updateBuddies(now = Date.now()) {
     }
     if (disguise !== 'chef') b.metChef = false;
     const line = b.lineUntil > Date.now() ? b.line : null;
-    const text = b.hover ? `${projectOf(s)}: ${LABELS[s.state] || s.state}` : line || { waiting: 'Needs you!', done: 'Done!' }[st] || '';
+    const text = b.hover ? `${projectOf(s)} (${agentLabel(s)}): ${LABELS[s.state] || s.state}` : line || { waiting: 'Needs you!', done: 'Done!' }[st] || '';
     if (b.bubble.textContent !== text) b.bubble.textContent = text;
     b.bubble.classList.toggle('show', !!text);
   }
@@ -2105,7 +2149,7 @@ function makeBuddy(s) {
     if (!dragging) window.claudetop.setIgnoreMouse(true);
     updateBuddies();
   });
-  node.addEventListener('click', () => window.claudetop.jumpTo(b.s.chain || []));
+  node.addEventListener('click', () => window.claudetop.jumpTo(b.s.chain || [], b.s.agent));
   node.addEventListener('contextmenu', (e) => {
     e.preventDefault();
     window.claudetop.showMenu();
@@ -2138,11 +2182,11 @@ function moveBuddies(t, dt) {
   }
 }
 
-// ---------- click: jump to Claude Code ----------
+// ---------- click: jump to active AI agent ----------
 function jumpToLead() {
   const lead = leadSession();
   if (!lead) return;
-  window.claudetop.jumpTo(lead.chain || []);
+  window.claudetop.jumpTo(lead.chain || [], lead.agent);
   el.classList.remove('jumped');
   void el.offsetWidth;
   el.classList.add('jumped');
@@ -2467,7 +2511,7 @@ el.addEventListener('wheel', (e) => {
 // Remember where Claude was standing, so the next start begins there (walk mode).
 let savedX = null;
 function rememberSpot() {
-  if (config.mode !== 'walk' || spanning || puppet || walker.x == null) return;
+  if (config.mode !== 'walk' || spanning || puppet || walker.x == null || walker.edge !== 0) return;
   const x = walker.x - home().left;
   if (savedX !== null && Math.abs(x - savedX) < 20) return;
   savedX = x;
@@ -2553,13 +2597,14 @@ function renderInfo() {
     .slice(0, 4)
     .map((s) => {
       const project = s.cwd ? s.cwd.split(/[\\/]/).filter(Boolean).pop() : 'session';
+      const tag = s.agent && s.agent !== 'claude' ? ` <span class="muted">[${escapeHtml(agentLabel(s))}]</span>` : '';
       const tool = s.state === 'working' && s.tool ? ` · ${escapeHtml(s.tool)}` : '';
       const reset = s.state === 'nocredit' && s.resetAt > now ? `, back at ${clock(s.resetAt)}` : '';
       const b = buddies.get(s.id);
       const dot = b ? `<span style="color:${b.color}">●</span> ` : '';
-      return `${dot}${escapeHtml(project)}: ${LABELS[s.state] || s.state}${reset}${tool} <span class="muted">${ago(now - s.at)}</span>`;
+      return `${dot}${escapeHtml(project)}${tag}: ${LABELS[s.state] || s.state}${reset}${tool} <span class="muted">${ago(now - s.at)}</span>`;
     });
-  if (!rows.length) rows.push('<span class="muted">No Claude Code sessions yet</span>');
+  if (!rows.length) rows.push('<span class="muted">No active AI agent sessions yet</span>');
   if (dancing) {
     const song = [media.artist, media.title].filter(Boolean).join(' – ');
     rows.push(`♪ ${escapeHtml(song || 'Vibing')}`);
@@ -2570,7 +2615,7 @@ function renderInfo() {
   if (window.claudetop.platform === 'android') {
     rows.push('<span class="muted">Tap: seen it · double-tap: pet · hold: settings</span>');
   } else {
-    if (sessions.length) rows.push('<span class="muted">Click to open Claude Code</span>');
+    if (sessions.length) rows.push(`<span class="muted">Click to open ${escapeHtml(agentLabel(leadSession()))}</span>`);
     rows.push(`<span class="muted">${config.mode === 'walk' ? 'Walking around' : 'Staying put'} · right-click for options</span>`);
   }
   info.innerHTML = [head, ...rows].join('<br>');
@@ -2674,11 +2719,92 @@ async function jumpOnto({ p, x }) {
   puppet = false;
 }
 
+function ceilingAt(x) {
+  const seg = layout && layout.segments ? layout.segments[segmentIndex(x)] || layout.home : null;
+  const ceil = seg && seg.ceil ? seg.ceil : 0;
+  return window.innerHeight - ceil - 4;
+}
+
+function canSpider() {
+  return (
+    !!config.spiderWalk &&
+    config.mode === 'walk' &&
+    !puppet &&
+    !dragging &&
+    !tv &&
+    !gaming &&
+    !crying &&
+    !scene &&
+    !burrowing &&
+    walker.on === null &&
+    walker.airBottom === null &&
+    !hop &&
+    !fall
+  );
+}
+
+function spiderBounds() {
+  const { min, max } = walkRange();
+  const botY = 4 + groundAt(walker.x ?? min, -Infinity);
+  const topY = ceilingAt(walker.x ?? min);
+  const cxMin = min + 48;
+  const cxMax = Math.max(cxMin, max + 48);
+  const cyMin = botY + 48;
+  const cyMax = Math.max(cyMin, topY - 48);
+  return { min, max, botY, topY, cxMin, cxMax, cyMin, cyMax };
+}
+
+function edgeAnchor(edge, pos, b = spiderBounds()) {
+  if (edge === 0) return { cx: Math.max(b.cxMin, Math.min(b.cxMax, pos)), cy: b.botY + 30 };
+  if (edge === 1) return { cx: b.cxMax + 14, cy: Math.max(b.cyMin, Math.min(b.cyMax, pos)) };
+  if (edge === 2) return { cx: Math.max(b.cxMin, Math.min(b.cxMax, pos)), cy: b.topY - 30 };
+  return { cx: b.cxMin - 14, cy: Math.max(b.cyMin, Math.min(b.cyMax, pos)) };
+}
+
+function edgeRange(edge, b = spiderBounds()) {
+  return edge === 0 || edge === 2 ? [b.cxMin, b.cxMax] : [b.cyMin, b.cyMax];
+}
+
+function currentEdgePos(b = spiderBounds()) {
+  if (walker.edge === 0) return Math.max(b.cxMin, Math.min(b.cxMax, (walker.x ?? b.min) + 48));
+  if (walker.edge === 2) return Math.max(b.cxMin, Math.min(b.cxMax, (walker.x ?? b.min) + 48));
+  return Math.max(b.cyMin, Math.min(b.cyMax, walker.y ?? b.cyMin));
+}
+
+function setEdgeClasses(edge) {
+  el.classList.toggle('edge-right', edge === 1);
+  el.classList.toggle('edge-top', edge === 2);
+  el.classList.toggle('edge-left', edge === 3);
+}
+
+function leaveWall(dropNow = true) {
+  const wasWall = walker.edge !== 0 || !!walker.corner;
+  const curY = walker.y;
+  walker.edge = 0;
+  walker.corner = null;
+  walker.edgeTarget = null;
+  walker.target = null;
+  walker.spiderRot = 0;
+  setEdgeClasses(0);
+  if (wasWall && dropNow && curY != null && !dragging && !puppet) {
+    const b = spiderBounds();
+    walker.x = Math.max(b.min, Math.min(b.max, walker.x ?? b.min));
+    const airB = curY - 30;
+    const land = 4 + groundAt(walker.x);
+    if (airB > land + 6) {
+      walker.airBottom = airB;
+      drop();
+    }
+  }
+  walker.y = null;
+}
+
 // ---------- movement ----------
 function pickTarget() {
   const { min, max } = walkRange();
   const clamp = (x) => Math.max(min, Math.min(max, x));
   if (scene === 'returning' || scene === 'homing') {
+    if (walker.edge !== 0) leaveWall(true);
     // Walk back onto the home screen (or to the saved spot in "stay in place" mode).
     // A roaming Claude is at home anywhere after a relief scene.
     const h = home();
@@ -2693,6 +2819,15 @@ function pickTarget() {
     return;
   }
   if (panicking) {
+    if (canSpider() && Math.random() < 0.7) {
+      const b = spiderBounds();
+      const nextEdge = Math.floor(Math.random() * 4);
+      const [lo, hi] = edgeRange(nextEdge, b);
+      walker.edgeTarget = { edge: nextEdge, pos: lo + Math.random() * (hi - lo) };
+      walker.target = null;
+      return;
+    }
+    if (walker.edge !== 0) leaveWall(true);
     // Mostly frantic sprints anywhere, sometimes a short dash back the other way.
     if (Math.random() < 0.4) {
       const dash = (80 + Math.random() * 160) * (Math.random() < 0.5 ? -1 : 1);
@@ -2700,6 +2835,30 @@ function pickTarget() {
     } else {
       walker.target = min + Math.random() * (max - min);
     }
+    return;
+  }
+  if (canSpider()) {
+    const b = spiderBounds();
+    const jump = walker.edge === 0 && Math.random() < 0.2 ? pickJump() : null;
+    if (jump) {
+      jumpOnto(jump);
+      return;
+    }
+    // Regularly roam onto the side walls and ceiling as well as along the current edge.
+    const changeEdge = Math.random() < (walker.edge === 0 ? 0.6 : 0.65);
+    let nextEdge = walker.edge;
+    if (changeEdge) {
+      const step = Math.random() < 0.5 ? 1 : 3;
+      nextEdge = (walker.edge + step) % 4;
+    }
+    const [lo, hi] = edgeRange(nextEdge, b);
+    const curPos = currentEdgePos(b);
+    const pos =
+      nextEdge !== walker.edge || state === 'working'
+        ? lo + Math.random() * (hi - lo)
+        : Math.max(lo, Math.min(hi, curPos - 200 + Math.random() * 400));
+    walker.edgeTarget = { edge: nextEdge, pos };
+    walker.target = nextEdge === 0 ? clamp(pos - 48) : null;
     return;
   }
   const jump = Math.random() < 0.35 ? pickJump() : null;
@@ -2716,11 +2875,12 @@ function speedFor() {
   if (scene === 'relief') return 0;
   if (scene === 'returning' || scene === 'homing') return 140;
   if (panicking) return isAgent() ? 160 : 290; // even in "stay in place" mode: this is an emergency
-  if (dancing || tv || crying || gaming || sleepbag) return 0;
+  if (tv || crying || gaming || sleepbag) return 0;
   if (config.mode !== 'walk') return 0;
   if (state === 'working' && held === 'coffee') return isAgent() ? 32 : 45; // no spilling
   if (state === 'working') return isAgent() ? 47 : 70 * (HAT_SPEED[config.hat] || 1);
   if (state === 'done' || state === 'recharged') return 30 * (HAT_SPEED[config.hat] || 1);
+  if (config.spiderWalk || dancing) return 32 * (HAT_SPEED[config.hat] || 1);
   return 0; // waiting, out of credits, resting: stand still
 }
 
@@ -2753,11 +2913,28 @@ function tick(t) {
   const dt = Math.min(0.1, (t - last) / 1000);
   last = t;
 
+  if (layout && layout.segments) {
+    const k = 1 - Math.exp(-45 * dt);
+    for (const s of layout.segments) {
+      if (s.targetGround !== undefined && s.ground !== s.targetGround) {
+        const diff = s.targetGround - s.ground;
+        s.ground = Math.abs(diff) < 0.25 ? s.targetGround : s.ground + diff * k;
+      }
+    }
+    if (layout.home && layout.home.targetGround !== undefined && layout.home.ground !== layout.home.targetGround) {
+      const diff = layout.home.targetGround - layout.home.ground;
+      layout.home.ground = Math.abs(diff) < 0.25 ? layout.home.targetGround : layout.home.ground + diff * k;
+    }
+  }
+
   const h = home();
   if (walker.x === null) walker.x = h.left + (config.fixedX ?? (h.right - h.left - WIDTH) / 2);
 
   // During a lock-in move the choreography steers; otherwise walk as usual.
   if (!puppet) {
+    if (walker.edge !== 0 && (!config.spiderWalk || config.mode !== 'walk' || tv || gaming || crying || scene)) {
+      leaveWall(true);
+    }
     // "Stay in place": if something carried Claude off its spot, it walks back.
     const spot = config.mode === 'fixed' && config.fixedX != null ? h.left + config.fixedX : null;
     if (spot !== null && !dragging && !scene && !panicking && Math.abs(walker.x - spot) > 3) {
@@ -2765,53 +2942,151 @@ function tick(t) {
       walker.target = null;
     }
     const { min, max } = walkRange();
-    walker.x = Math.max(min, Math.min(max, walker.x));
+    if (walker.edge === 0 && !walker.corner) walker.x = Math.max(min, Math.min(max, walker.x));
 
     const speed = speedFor();
     let moving = false;
-    if (speed > 0 && t >= walker.pauseUntil) {
-      if (walker.target === null) pickTarget();
-      if (puppet) {
-        requestAnimationFrame(tick); // off on a jump
-        return;
+    if (walker.corner) {
+      const p = Math.min(1, (t - walker.corner.t0) / walker.corner.ms);
+      const e = p * (2 - p);
+      const cx = walker.corner.fromCx + (walker.corner.toCx - walker.corner.fromCx) * e;
+      const cy = walker.corner.fromCy + (walker.corner.toCy - walker.corner.fromCy) * e;
+      walker.x = cx - 48;
+      walker.y = cy;
+      walker.spiderRot = walker.corner.fromRot + (walker.corner.toRot - walker.corner.fromRot) * e;
+      moving = true;
+      if (p >= 1) {
+        walker.edge = walker.corner.nextEdge;
+        walker.spiderRot = ((walker.corner.toRot % 360) + 360) % 360;
+        if (walker.edge === 0) {
+          walker.spiderRot = 0;
+          walker.y = null;
+        }
+        setEdgeClasses(walker.edge);
+        walker.corner = null;
       }
-      // The hats' ways of travelling (digging, flying...) start from the floor.
-      if (TRAVEL[config.hat] && walker.on === null && !panicking && !dragging && Math.abs(walker.target - walker.x) > DIG_MIN_TRIP) {
-        TRAVEL[config.hat](walker.target);
-        requestAnimationFrame(tick);
-        return;
-      }
-      const delta = walker.target - walker.x;
-      if (Math.abs(delta) < 2) {
-        walker.target = null;
-        if (scene === 'returning' || scene === 'homing') endScene();
-        else {
-          walker.pauseUntil = t + pauseFor();
-          if (isAgent() && panicking && Math.random() < 0.6) tossCoin();
-          else if (isAgent()) lookOverShoulder();
+    } else if (speed > 0 && t >= walker.pauseUntil) {
+      if (canSpider()) {
+        if (!walker.edgeTarget) pickTarget();
+        if (puppet) {
+          requestAnimationFrame(tick);
+          return;
+        }
+        if (walker.edge === 0 && !dancing && TRAVEL[config.hat] && walker.on === null && !panicking && !dragging && walker.target !== null && Math.abs(walker.target - walker.x) > DIG_MIN_TRIP) {
+          walker.edgeTarget = null;
+          TRAVEL[config.hat](walker.target);
+          requestAnimationFrame(tick);
+          return;
+        }
+        const et = walker.edgeTarget;
+        if (et) {
+          const b = spiderBounds();
+          const curEdge = walker.edge;
+          const curPos = currentEdgePos(b);
+          const [lo, hi] = edgeRange(curEdge, b);
+          if (et.edge === curEdge) {
+            const targetPos = Math.max(lo, Math.min(hi, et.pos));
+            const delta = targetPos - curPos;
+            if (Math.abs(delta) < 2) {
+              walker.edgeTarget = null;
+              walker.target = null;
+              walker.pauseUntil = t + pauseFor();
+            } else {
+              const step = Math.sign(delta) * Math.min(Math.abs(delta), speed * dt);
+              const nextPos = curPos + step;
+              walker.dir = curEdge === 0 || curEdge === 1 ? Math.sign(delta) : -Math.sign(delta);
+              const pt = edgeAnchor(curEdge, nextPos, b);
+              walker.x = pt.cx - 48;
+              walker.y = curEdge === 0 ? null : pt.cy;
+              moving = true;
+            }
+          } else {
+            const ccwDist = (et.edge - curEdge + 4) % 4;
+            const cw = ccwDist === 3 || (ccwDist === 2 && walker.dir < 0);
+            const stepDir = cw ? -1 : 1; // +1 = CCW (edge -> (edge+1)%4), -1 = CW
+            walker.dir = stepDir;
+            const cornerForward = curEdge === 0 || curEdge === 1 ? stepDir > 0 : stepDir < 0;
+            const exitPos = cornerForward ? hi : lo;
+            const delta = exitPos - curPos;
+            if (Math.abs(delta) < 2) {
+              const nextEdge = (curEdge + (stepDir > 0 ? 1 : 3)) % 4;
+              const [nlo, nhi] = edgeRange(nextEdge, b);
+              const enterPos = (nextEdge === 0 || nextEdge === 1) ? (stepDir > 0 ? nlo : nhi) : (stepDir > 0 ? nhi : nlo);
+              const fromPt = edgeAnchor(curEdge, exitPos, b);
+              const toPt = edgeAnchor(nextEdge, enterPos, b);
+              const fromRot = walker.spiderRot;
+              const toRot = fromRot + (stepDir > 0 ? -90 : 90);
+              walker.corner = {
+                fromCx: fromPt.cx,
+                fromCy: fromPt.cy,
+                toCx: toPt.cx,
+                toCy: toPt.cy,
+                fromRot,
+                toRot,
+                nextEdge,
+                t0: t,
+                ms: 170,
+              };
+              moving = true;
+            } else {
+              const nextPos = curPos + Math.sign(delta) * Math.min(Math.abs(delta), speed * dt);
+              const pt = edgeAnchor(curEdge, nextPos, b);
+              walker.x = pt.cx - 48;
+              walker.y = curEdge === 0 ? null : pt.cy;
+              moving = true;
+            }
+          }
         }
       } else {
-        walker.dir = Math.sign(delta);
-        const nx = walker.x + walker.dir * Math.min(Math.abs(delta), speed * dt);
-        if (wallAhead(nx)) {
-          // Bump into the taller window and turn round.
+        if (walker.target === null) pickTarget();
+        if (puppet) {
+          requestAnimationFrame(tick); // off on a jump
+          return;
+        }
+        // The hats' ways of travelling (digging, flying...) start from the floor.
+        if (!dancing && TRAVEL[config.hat] && walker.on === null && !panicking && !dragging && Math.abs(walker.target - walker.x) > DIG_MIN_TRIP) {
+          TRAVEL[config.hat](walker.target);
+          requestAnimationFrame(tick);
+          return;
+        }
+        const delta = walker.target - walker.x;
+        if (Math.abs(delta) < 2) {
           walker.target = null;
-          walker.dir = -walker.dir;
-          walker.pauseUntil = t + pauseFor();
+          if (scene === 'returning' || scene === 'homing') endScene();
+          else {
+            walker.pauseUntil = t + pauseFor();
+            if (isAgent() && panicking && Math.random() < 0.6) tossCoin();
+            else if (isAgent()) lookOverShoulder();
+          }
         } else {
-          walker.x = nx;
-          moving = true;
+          walker.dir = Math.sign(delta);
+          const nx = walker.x + walker.dir * Math.min(Math.abs(delta), speed * dt);
+          if (wallAhead(nx)) {
+            // Bump into the taller window and turn round.
+            walker.target = null;
+            walker.dir = -walker.dir;
+            walker.pauseUntil = t + pauseFor();
+          } else {
+            walker.x = nx;
+            moving = true;
+          }
         }
       }
     }
+    el.classList.toggle('spider-walk', !!config.spiderWalk);
     el.classList.toggle('walking', moving);
-    el.classList.toggle('riding', moving && RIDES.includes(config.hat));
+    el.classList.toggle('riding', moving && walker.edge === 0 && RIDES.includes(config.hat));
   }
 
-  const surface = surfaceAt(walker.x);
+  const surface = walker.edge === 0 && !walker.corner ? surfaceAt(walker.x) : { ground: groundAt(walker.x, -Infinity), id: null };
   const ground = surface.ground;
   const wasOn = walker.on;
-  if (walker.airBottom !== null) {
+  if (walker.edge !== 0 || walker.corner) {
+    walker.level = ground;
+    walker.on = null;
+    hop = null;
+    fall = null;
+  } else if (walker.airBottom !== null) {
     // In the air: whatever is below now is what it'll land on.
     walker.level = walker.airBottom - 4;
     walker.on = null;
@@ -2845,16 +3120,34 @@ function tick(t) {
       el.classList.remove('falling');
       el.classList.add('landing');
       setTimeout(() => el.classList.remove('landing'), 300);
-    } else floor = fall.from + (fall.to - fall.from) * p * p;
+    } else floor = Math.max(ground, fall.from + (fall.to - fall.from) * p * p);
   }
   el.classList.toggle('hopping', !!hop);
 
   if (tv && !tv.flying) placeTv();
   placeBanner();
   sprite.classList.toggle('flip', walker.dir < 0);
+  if (walker.spiderRot) {
+    sprite.style.transform = `rotate(${walker.spiderRot}deg)${walker.dir < 0 ? ' scaleX(-1)' : ''}`;
+  } else {
+    sprite.style.transform = '';
+  }
   el.style.left = `${Math.round(walker.x)}px`;
-  const bottom = walker.airBottom ?? 4 + floor - walker.sink;
-  el.style.bottom = `${bottom}px`;
+  let bottom;
+  if (walker.corner) {
+    bottom = (walker.y ?? 34) - 30;
+  } else if (walker.edge !== 0 && !dragging && walker.airBottom === null) {
+    const b = spiderBounds();
+    const pos = walker.edge === 2 ? walker.x + 48 : (walker.y ?? b.cyMin);
+    const pt = edgeAnchor(walker.edge, pos, b);
+    walker.x = pt.cx - 48;
+    walker.y = pt.cy;
+    el.style.left = `${Math.round(walker.x)}px`;
+    bottom = pt.cy - 30;
+  } else {
+    bottom = walker.airBottom ?? 4 + floor - walker.sink;
+  }
+  el.style.bottom = `${Math.round(bottom)}px`;
   // Digging: whatever is below the floor line is underground, so cut it off.
   const below = burrowing ? Math.max(0, 4 + ground - bottom) : 0;
   el.style.clipPath = below > 0 ? `inset(-400px -400px ${below}px -400px)` : '';
@@ -2926,6 +3219,16 @@ window.addEventListener('mousemove', (e) => {
   if (!dragging) return;
   if (!dragging.moved && Math.hypot(e.clientX - dragging.startX, e.clientY - dragging.startY) < 4) return;
   dragging.moved = true;
+  if (walker.edge !== 0 || walker.corner) {
+    const curY = walker.y;
+    walker.edge = 0;
+    walker.corner = null;
+    walker.edgeTarget = null;
+    walker.spiderRot = 0;
+    setEdgeClasses(0);
+    if (curY != null) walker.airBottom = Math.max(4 + groundAt(walker.x), curY - 30);
+    walker.y = null;
+  }
   const { min, max } = walkRange();
   walker.x = Math.max(min, Math.min(max, e.clientX - dragging.offset));
   // Lift it off the floor too.
@@ -2979,7 +3282,42 @@ window.addEventListener('mouseup', () => {
       return;
     }
   }
-  if (walker.airBottom !== null) drop();
+  if (walker.airBottom !== null) {
+    if (config.spiderWalk && config.mode === 'walk') {
+      const b = spiderBounds();
+      if (walker.airBottom + 60 >= b.topY - 36) {
+        walker.edge = 2;
+        walker.spiderRot = 180;
+        walker.y = b.topY - 30;
+        walker.airBottom = null;
+        walker.edgeTarget = null;
+        walker.target = null;
+        setEdgeClasses(2);
+      } else if (walker.x <= b.min + 32 && walker.airBottom > b.botY + 36) {
+        walker.edge = 3;
+        walker.spiderRot = 90;
+        walker.y = Math.max(b.cyMin, Math.min(b.cyMax, walker.airBottom + 30));
+        walker.x = b.cxMin - 14 - 48;
+        walker.airBottom = null;
+        walker.edgeTarget = null;
+        walker.target = null;
+        setEdgeClasses(3);
+      } else if (walker.x >= b.max - 32 && walker.airBottom > b.botY + 36) {
+        walker.edge = 1;
+        walker.spiderRot = 270;
+        walker.y = Math.max(b.cyMin, Math.min(b.cyMax, walker.airBottom + 30));
+        walker.x = b.cxMax + 14 - 48;
+        walker.airBottom = null;
+        walker.edgeTarget = null;
+        walker.target = null;
+        setEdgeClasses(1);
+      } else {
+        drop();
+      }
+    } else {
+      drop();
+    }
+  }
   if (config.mode === 'fixed' && !spanning) {
     config.fixedX = walker.x - home().left;
     window.claudetop.setFixedX(config.fixedX);
@@ -3003,8 +3341,17 @@ window.claudetop.onConfig((cfg) => {
   const wasRunning = !!config.hitmanRunning;
   const firstConfig = !configLoaded;
   const movedScreen = configLoaded && cfg.displayId !== config.displayId;
+  const spiderEnabledNow = configLoaded && !!cfg.spiderWalk && !config.spiderWalk;
   configLoaded = true;
   config = cfg;
+  if (spiderEnabledNow && !puppet) {
+    walker.pauseUntil = 0;
+    walker.target = null;
+    const b = spiderBounds();
+    const firstSide = walker.x + 48 >= (b.cxMin + b.cxMax) / 2 ? 1 : 3;
+    walker.edgeTarget = { edge: firstSide, pos: b.cyMin + (b.cyMax - b.cyMin) * 0.45 };
+  }
+  if (!cfg.spiderWalk && walker.edge !== 0) leaveWall(true);
   // Switching to "stay in place" pins Claude right where it's standing.
   if (enteringFixed && walker.x != null) {
     config.fixedX = walker.x - home().left;
@@ -3017,8 +3364,13 @@ window.claudetop.onConfig((cfg) => {
   if (!firstConfig && !!cfg.hitmanRunning !== wasRunning) hitmanChanged(!!cfg.hitmanRunning, hatChanged);
   // A panic run or relief walk already ends on the new home screen by itself.
   if (movedScreen && !panicking && !scene && !puppet) {
-    pendingMove = true;
-    setSpanning(true);
+    if (cfg.mixedDpi) {
+      walker.x = null;
+      walker.target = null;
+    } else {
+      pendingMove = true;
+      setSpanning(true);
+    }
   }
   applySpan(); // "Roam across all screens" may have been switched
   setState(computeState(Date.now()));
@@ -3043,6 +3395,25 @@ window.claudetop.onPlatforms((next) => {
 });
 
 window.claudetop.onLayout((next) => {
+  const sameFrame =
+    layout &&
+    layout.winX === next.winX &&
+    layout.winY === next.winY &&
+    layout.segments &&
+    next.segments &&
+    layout.segments.length === next.segments.length;
+  if (sameFrame) {
+    // Keep visual floor and active hops smooth while riding an auto-hiding taskbar.
+    next.segments = next.segments.map((s, i) => {
+      const prev = layout.segments[i];
+      return prev ? { ...s, ground: prev.ground, targetGround: s.ground } : { ...s, targetGround: s.ground };
+    });
+    if (next.home && layout.home) {
+      next.home = { ...next.home, ground: layout.home.ground, targetGround: next.home.ground };
+    }
+    layout = next;
+    return;
+  }
   // Keep Claude on the same spot of the screen while the window moves or resizes.
   if (layout && walker.x !== null) walker.x += layout.winX - next.winX;
   if (layout && walker.target !== null) walker.target += layout.winX - next.winX;

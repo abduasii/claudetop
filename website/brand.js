@@ -3,14 +3,14 @@ window.BRAND = {
   name: 'claudetop',
   tagline: 'A tiny Claude for your taskbar.',
   description:
-    'claudetop sits on your taskbar and acts out what Claude Code is doing. It works while Claude works, ' +
-    'waves when Claude needs you, and celebrates when the job is done.',
+    'claudetop sits on your screen edges and acts out what your AI coding agents are doing. It works while they work, ' +
+    'waves when an agent needs you, and celebrates when the job is done.',
 
   // Shown in the footer as "Made by …". Leave empty to hide.
-  maker: 'potata',
+  maker: 'abduasii',
   // Any of these that are filled in appear in the footer.
   links: {
-    github: 'https://github.com/benceandrastoth-ply/claudetop',
+    github: 'https://github.com/abduasii/claudetop',
     discord: '',
     x: '',
   },

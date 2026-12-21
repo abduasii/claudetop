@@ -64,7 +64,7 @@ if (SETUP_FLAGS.some((f) => process.argv.includes(f)) || hatArg) {
       fs.mkdirSync(path.dirname(file), { recursive: true });
       fs.writeFileSync(file, JSON.stringify(saved, null, 2));
     }
-    if (has('--install-hooks')) hooksSetup.installHooks(hookCommand());
+    if (has('--install-hooks')) hooksSetup.installHooks(hookCommand(), { allDetected: true });
     if (has('--uninstall-hooks')) hooksSetup.uninstallHooks();
     if (has('--start-with-windows')) setStartsAtLogin(true);
     if (has('--no-start-with-windows')) setStartsAtLogin(false);
@@ -107,6 +107,7 @@ let config = {
   panicWhenDone: false,
   roam: false, // wander over every monitor instead of staying on the chosen one
   walkOnWindows: false, // the whole screen, standing on top of windows (not maximized ones)
+  spiderWalk: false, // walk round all four edges of the display like a spider
   hat: 'none', // 'none' | 'hard' | 'propeller' | 'miner' | 'agent47'
   dance: 'apps', // 'off' | 'apps' (music apps only) | 'any' (anything playing, browsers too)
   tv: true, // sit down and watch a little TV while you watch videos
@@ -144,6 +145,7 @@ const BROWSERS = [
   'chrome', 'msedge', 'firefox', 'brave', 'opera', 'vivaldi', 'arc', 'librewolf', 'waterfox',
   'zen', 'floorp', 'chromium', 'thorium', 'yandex', 'iexplore',
 ];
+const VIDEO_PLAYERS = /^(vlc|mpv|mpvnet|mpc-hc|mpc-hc64|mpc-be|mpc-be64|potplayermini64|potplayermini|wmplayer|ffplay|smplayer|celluloid|kmplayer|microsoft\.media\.player|zunevideo)(\.exe)?$/i;
 const LOCK_IN_LINES = [
   'Lock in.',
   'Bro. Lock in.',
@@ -182,7 +184,16 @@ let hitmanSince = 0;
 let micInUse = false; // some app is using the microphone: probably a call
 function shownConfig() {
   const hitman = config.hitmanAuto && hitmanRunning && config.hat !== 'agent47';
-  return { ...config, hat: hitman ? 'agent47' : config.hat, hitmanActive: hitman, hitmanRunning, hitmanSince, micInUse };
+  return {
+    ...config,
+    hat: hitman ? 'agent47' : config.hat,
+    hitmanActive: hitman,
+    hitmanRunning,
+    hitmanSince,
+    micInUse,
+    mixedDpi: hasMixedDpi(),
+    connectedAgents: hooksSetup.connectedAgentIds(),
+  };
 }
 
 function setHitman(running) {
@@ -330,8 +341,13 @@ function watchFocus() {
     buffered += chunk;
     const lines = buffered.split(/\r?\n/);
     buffered = lines.pop();
+    let focusChanged = false;
     for (const line of lines) {
       if (!line) continue;
+      if (line.startsWith('TASKBAR\t')) {
+        parseAutoHideTaskbar(line.slice(8));
+        continue;
+      }
       if (line.startsWith('LOCKIN\t')) {
         const [, hwnd, windowRect, tabRect] = line.split('\t');
         startLockIn(hwnd, parseRect(windowRect), parseRect(tabRect));
@@ -355,17 +371,23 @@ function watchFocus() {
         continue;
       }
       if (line.startsWith('MEDIA\t')) {
-        const [, playing, app, artist, title, album] = line.split('\t');
-        media = { playing: playing === '1', app: app || '', artist: artist || '', title: title || '', album: album || '' };
+        const [, playing, app, artist, title, album, type] = line.split('\t');
+        media = { playing: playing === '1', app: app || '', artist: artist || '', title: title || '', album: album || '', type: type || '' };
         if (win) win.webContents.send('media', media);
         continue;
       }
       const [pid, name, title, rect] = line.split('\t');
       focus = { pid: Number(pid), name: name || '', title: title || '', rect: rect || '' };
+      focusChanged = true;
     }
-    if (win) win.webContents.send('focus', focus);
-    phoneFocusChanged();
-    updateGame();
+    if (focusChanged) {
+      if (win) win.webContents.send('focus', focus);
+      if (!hiddenForGame && win && /^explorer$/i.test(focus.name || '')) {
+        win.setAlwaysOnTop(true, 'screen-saver');
+      }
+      phoneFocusChanged();
+      updateGame();
+    }
   });
   watcher.on('exit', () => {
     if (focusWatcher !== watcher) return; // replaced on purpose
@@ -388,8 +410,10 @@ function updateGame() {
     const b = d.bounds;
     const covers = rect.x <= b.x + 2 && rect.y <= b.y + 2 && rect.x + rect.width >= b.x + b.width - 2 && rect.y + rect.height >= b.y + b.height - 2;
     if (covers) {
-      const browser = BROWSERS.some((n) => (focus.name || '').toLowerCase().startsWith(n));
-      game = { active: true, name: focus.name, title: focus.title, browser, bounds: b };
+      const proc = (focus.name || '').toLowerCase();
+      const browser = BROWSERS.some((n) => proc.startsWith(n));
+      const videoApp = browser || VIDEO_PLAYERS.test(proc);
+      game = { active: true, name: focus.name, title: focus.title, browser, videoApp, bounds: b };
     }
   }
   const key = JSON.stringify(game);
@@ -401,7 +425,7 @@ function updateGame() {
 // Click on Claude: bring up the terminal (or editor) that session runs in. The hook recorded
 // the session's process chain; the first of those processes with a window is the one.
 const NOT_HOSTS = /^(explorer|svchost|services|wininit|winlogon|sihost|systemd|init|login|sshd|gnome-session-b|gnome-shell|kdeinit5|plasmashell)(\.exe)?$/i;
-ipcMain.on('jump-to', (_e, chain) => {
+ipcMain.on('jump-to', (_e, chain, agent) => {
   const pids = (chain || [])
     .map((entry) => {
       const [pid, ...name] = String(entry).split(':');
@@ -413,7 +437,8 @@ ipcMain.on('jump-to', (_e, chain) => {
     if (focusWatcher) focusWatcher.focusPids(pids);
     return;
   }
-  try { fs.writeFileSync(CMD_FILE, `focus ${pids.join(',')}`); } catch {}
+  const suffix = agent ? `\t${String(agent).replace(/[\r\n\t]/g, '')}` : '';
+  try { fs.writeFileSync(CMD_FILE, `focus ${pids.join(',')}${suffix}`); } catch {}
 });
 
 // Game mode on Claude's screen: get out of the way entirely.
@@ -496,47 +521,225 @@ function targetDisplay() {
 // so stand on the taskbar instead of behind it.
 const WSL_TASKBAR = isLinux && /microsoft/i.test(os.release()) ? 48 : 0;
 
+// Windows auto-hide taskbar state per display id: keeps the screen edge trigger strip clear
+// (and prevents QUNS_BUSY fullscreen suppression) while sliding claudetop's floor with the bar.
+let autoHideTaskbars = null; // null = docked, Map<displayId, { edge, winArea, workArea }> when auto-hide
+
+function edgeGapDip(d) {
+  return Math.max(2, Math.ceil(3 / (d.scaleFactor || 1)));
+}
+
+function findDisplayForMonitor(ml, mt, mr, mb, isPrimary) {
+  const primary = screen.getPrimaryDisplay();
+  if (isPrimary) return primary;
+  const mw = mr - ml;
+  const mh = mb - mt;
+  const all = screen.getAllDisplays();
+  const nonPrimary = all.length > 1 ? all.filter((x) => x.id !== primary.id) : all;
+  const center = screen.screenToDipPoint({ x: Math.round((ml + mr) / 2), y: Math.round((mt + mb) / 2) });
+  const sizeMatches = nonPrimary.filter(
+    (x) => Math.abs(Math.round(x.bounds.width * x.scaleFactor) - mw) <= 2 &&
+      Math.abs(Math.round(x.bounds.height * x.scaleFactor) - mh) <= 2,
+  );
+  const pool = sizeMatches.length ? sizeMatches : nonPrimary;
+  if (pool.length === 1) return pool[0];
+  let best = pool[0] || primary;
+  let bestDist = Infinity;
+  for (const x of pool) {
+    const cx = x.bounds.x + x.bounds.width / 2;
+    const cy = x.bounds.y + x.bounds.height / 2;
+    const dist = (cx - center.x) ** 2 + (cy - center.y) ** 2;
+    if (dist < bestDist) { bestDist = dist; best = x; }
+  }
+  return best;
+}
+
+function parseAutoHideTaskbar(payload) {
+  if (payload === '0') {
+    if (autoHideTaskbars === null) return;
+    autoHideTaskbars = null;
+    if (win) placeWindow();
+    return;
+  }
+  // focus-watch emits "1\t<trayRect>|<monRect>|<isPrimary>;..." and watchFocus strips only "TASKBAR\t".
+  if (payload.startsWith('1\t')) payload = payload.slice(2);
+  const next = new Map();
+  let metaChanged = autoHideTaskbars === null;
+  let becameShown = false;
+  for (const item of payload.split(';').filter(Boolean)) {
+    const [trayPart, monPart, priPart] = item.split('|');
+    if (!trayPart || !monPart) continue;
+    const [tl, tt, tr, tb] = trayPart.split(',').map(Number);
+    const [ml, mt, mr, mb] = monPart.split(',').map(Number);
+    const mw = mr - ml;
+    const mh = mb - mt;
+    if (![tl, tt, tr, tb, ml, mt, mr, mb].every(Number.isFinite) || mw <= 0 || mh <= 0 || tr <= tl || tb <= tt) continue;
+    const d = findDisplayForMonitor(ml, mt, mr, mb, priPart === '1');
+    if (!d) continue;
+    const b = d.bounds;
+    const sx = b.width / mw;
+    const sy = b.height / mh;
+    const t = {
+      x: b.x + (tl - ml) * sx,
+      y: b.y + (tt - mt) * sy,
+      width: (tr - tl) * sx,
+      height: (tb - tt) * sy,
+    };
+    const gap = edgeGapDip(d);
+    const right = b.x + b.width;
+    const bottom = b.y + b.height;
+    let edge = 'bottom';
+    const workArea = { ...b };
+    const winArea = { ...b };
+    if (t.width >= t.height) {
+      if (t.y + t.height / 2 >= b.y + b.height / 2) {
+        edge = 'bottom';
+        winArea.height = Math.max(1, b.height - gap);
+        const visTop = Math.min(bottom - gap, Math.max(b.y, Math.round(t.y)));
+        workArea.height = Math.max(1, visTop - b.y);
+      } else {
+        edge = 'top';
+        winArea.y = b.y + gap;
+        winArea.height = Math.max(1, b.height - gap);
+        const visBot = Math.max(b.y + gap, Math.min(bottom, Math.round(t.y + t.height)));
+        workArea.y = visBot;
+        workArea.height = Math.max(1, bottom - visBot);
+      }
+    } else if (t.x + t.width / 2 < b.x + b.width / 2) {
+      edge = 'left';
+      winArea.x = b.x + gap;
+      winArea.width = Math.max(1, b.width - gap);
+      const visRight = Math.max(b.x + gap, Math.min(right, Math.round(t.x + t.width)));
+      workArea.x = visRight;
+      workArea.width = Math.max(1, right - visRight);
+    } else {
+      edge = 'right';
+      winArea.width = Math.max(1, b.width - gap);
+      const visLeft = Math.min(right - gap, Math.max(b.x, Math.round(t.x)));
+      workArea.width = Math.max(1, visLeft - b.x);
+    }
+    const shown =
+      workArea.x > winArea.x ||
+      workArea.y > winArea.y ||
+      workArea.width < winArea.width ||
+      workArea.height < winArea.height;
+    const prev = autoHideTaskbars ? autoHideTaskbars.get(d.id) : null;
+    if (!prev || prev.edge !== edge || prev.winArea.x !== winArea.x || prev.winArea.y !== winArea.y ||
+        prev.winArea.width !== winArea.width || prev.winArea.height !== winArea.height) {
+      metaChanged = true;
+    }
+    if (shown && (!prev || !prev.shown)) becameShown = true;
+    next.set(d.id, { edge, winArea, workArea, shown });
+  }
+  if (autoHideTaskbars && autoHideTaskbars.size !== next.size) metaChanged = true;
+  autoHideTaskbars = next;
+  if (!win) return;
+  if (metaChanged) placeWindow();
+  else sendLayout();
+  if ((becameShown || metaChanged) && !hiddenForGame) win.setAlwaysOnTop(true, 'screen-saver');
+}
+
 // The part of a monitor that isn't taskbar or panel. Electron can't see Hyprland's bars
 // (waybar...), so there Hyprland says how much room they take.
 function areaOf(d) {
-  if (!IS_HYPRLAND) return d.workArea;
-  const r = hypr.reservedFor(d.id);
-  return { x: d.bounds.x + r.l, y: d.bounds.y + r.t, width: d.bounds.width - r.l - r.r, height: d.bounds.height - r.t - r.b };
+  if (IS_HYPRLAND) {
+    const r = hypr.reservedFor(d.id);
+    return { x: d.bounds.x + r.l, y: d.bounds.y + r.t, width: d.bounds.width - r.l - r.r, height: d.bounds.height - r.t - r.b };
+  }
+  if (autoHideTaskbars && autoHideTaskbars.has(d.id)) return autoHideTaskbars.get(d.id).workArea;
+  return d.workArea;
 }
+
+// Fixed window bounds per display: matches areaOf except on auto-hide taskbars, where the window
+// stops just short of the trigger edge so we never resize mid-animation.
+function windowAreaOf(d) {
+  if (IS_HYPRLAND) return areaOf(d);
+  if (autoHideTaskbars && autoHideTaskbars.has(d.id)) return autoHideTaskbars.get(d.id).winArea;
+  if (process.platform === 'win32' && d.workArea.height === d.bounds.height && d.workArea.width === d.bounds.width &&
+      (!autoHideTaskbars || autoHideTaskbars.size === 0)) {
+    return { x: d.bounds.x, y: d.bounds.y, width: d.bounds.width, height: Math.max(1, d.bounds.height - edgeGapDip(d)) };
+  }
+  return d.workArea;
+}
+
 const floorOf = (d) => areaOf(d).y + areaOf(d).height - WSL_TASKBAR;
+const windowFloorOf = (d) => windowAreaOf(d).y + windowAreaOf(d).height - WSL_TASKBAR;
 
 // Walking on windows needs to know where they are: Windows' helper, Hyprland, or xprop.
 const canSeeWindows = () =>
   process.platform === 'win32' || (isLinux && !IS_WSL && (IS_HYPRLAND || (linux.available.xprop && linux.available.xwininfo)));
 const walksOnWindows = () => !!config.walkOnWindows && canSeeWindows();
 
+function hasMixedDpi() {
+  const all = screen.getAllDisplays();
+  return new Set(all.map((d) => d.scaleFactor)).size > 1;
+}
+
+// A single Windows HWND can only use one DPI scale factor at a time, so only span across
+// monitors sharing the home display's scale factor when mixed DPI is present.
+function compatibleDisplays(home, wantAll) {
+  const all = screen.getAllDisplays();
+  if (!wantAll) return [home];
+  if (process.platform === 'win32') {
+    const same = all.filter((d) => d.scaleFactor === home.scaleFactor);
+    return same.length ? same : [home];
+  }
+  return all;
+}
+
 let winBounds = null;
+function applyWinBounds(bounds, tries = 4) {
+  if (!win) return;
+  win.setBounds(bounds);
+  if (process.platform !== 'win32' || tries <= 0) return;
+  const got = win.getBounds();
+  if (got.x !== bounds.x || got.y !== bounds.y || got.width !== bounds.width || got.height !== bounds.height) {
+    setTimeout(() => {
+      if (win && winBounds === bounds) applyWinBounds(bounds, tries - 1);
+    }, 40);
+  }
+}
+
 function placeWindow() {
   const home = targetDisplay();
-  const displays = spanAll || fullScreen ? screen.getAllDisplays() : [home];
-  const left = Math.min(...displays.map((d) => areaOf(d).x));
-  const right = Math.max(...displays.map((d) => areaOf(d).x + areaOf(d).width));
-  const floors = displays.map(floorOf);
-  const bottom = Math.max(...floors);
-  // Walking on windows: from the top of the screen down, so Claude can get onto any of them.
-  const tall = fullScreen || walksOnWindows();
-  const top = tall ? Math.min(...displays.map((d) => d.bounds.y)) : Math.min(...floors) - STRIP_HEIGHT;
+  const displays = compatibleDisplays(home, spanAll || fullScreen);
+  const winAreas = displays.map(windowAreaOf);
+  const left = Math.min(...winAreas.map((a) => a.x));
+  const right = Math.max(...winAreas.map((a) => a.x + a.width));
+  const bottom = Math.max(...displays.map(windowFloorOf));
+  // Keep 1px off the very top on Windows so a tall overlay never matches exact monitor bounds (QUNS_BUSY).
+  const minTop = Math.min(...displays.map((d) => d.bounds.y)) + (process.platform === 'win32' ? 1 : 0);
+  const anyAutoHide = !!(autoHideTaskbars && autoHideTaskbars.size > 0);
+  const tall = fullScreen || walksOnWindows() || !!config.spiderWalk;
+  const top = tall
+    ? Math.max(minTop, Math.min(...winAreas.map((a) => a.y)))
+    : Math.max(minTop, Math.min(...displays.map(windowFloorOf)) - STRIP_HEIGHT - (anyAutoHide ? 64 : 0));
   winBounds = { x: left, y: top, width: right - left, height: bottom - top };
-  win.setBounds(winBounds);
+  applyWinBounds(winBounds);
   if (IS_HYPRLAND) placeOnHyprland();
+  sendLayout();
+}
 
+function sendLayout() {
+  if (!win || !winBounds) return;
+  const home = targetDisplay();
+  const displays = compatibleDisplays(home, spanAll || fullScreen);
+  const left = winBounds.x;
+  const top = winBounds.y;
+  const bottom = winBounds.y + winBounds.height;
   const segment = (d) => ({
     left: areaOf(d).x - left,
     right: areaOf(d).x + areaOf(d).width - left,
-    ground: bottom - floorOf(d),
+    ground: Math.max(0, bottom - floorOf(d)),
+    ceil: Math.max(0, areaOf(d).y - top),
   });
-  const all = screen.getAllDisplays();
+  const all = compatibleDisplays(home, true);
   win.webContents.send('layout', {
     winX: left,
     winY: top,
     home: segment(home),
     segments: displays.map(segment),
-    // the whole desktop, even when the window covers only one monitor
+    // the reachable desktop within the window's DPI group
     desktop: {
       left: Math.min(...all.map((d) => areaOf(d).x)) - left,
       right: Math.max(...all.map((d) => areaOf(d).x + areaOf(d).width)) - left,
@@ -647,7 +850,7 @@ function createWindow() {
 
   const onDisplaysChanged = () => {
     placeWindow();
-    rebuildMenus();
+    pushConfig();
   };
   screen.on('display-metrics-changed', onDisplaysChanged);
   screen.on('display-added', onDisplaysChanged);
@@ -657,12 +860,14 @@ function createWindow() {
 // ---------- phone (the Android app) ----------
 // Paired phones follow the sessions over the local network (src/phone-bridge.js).
 let bridge = null;
-const CLAUDE_TITLE = /^[^\p{L}\p{N}\s]\s|claude/iu; // same test as the page's
+const AGENT_TITLE = /^[^\p{L}\p{N}\s]\s|claude|antigravity|qwen|deepseek|\bdsh\b|hermes|bionic/iu;
+const AGENT_PROCS = /^(claude|antigravity|agy|deepseek\s*harness|qwen|hermes|bionic)(\.exe)?$/i;
 
 // The phone needs the window in front only to tell whether you've seen a "done", so other
 // windows' titles stay on this PC.
 function phoneFocus() {
-  const f = { pid: focus.pid, name: focus.name, title: CLAUDE_TITLE.test(focus.title || '') ? focus.title : '' };
+  const showTitle = AGENT_TITLE.test(focus.title || '') || AGENT_PROCS.test(focus.name || '');
+  const f = { pid: focus.pid, name: focus.name, title: showTitle ? focus.title : '' };
   if (focus.available === false) f.available = false;
   return f;
 }
@@ -692,7 +897,7 @@ function startBridge() {
     snapshot: () => ({ sessions: lastSessions, focus: phoneFocus() }),
     onPaired: (phone) => {
       if (pairAbort) pairAbort.abort();
-      dialog.showMessageBox({ type: 'info', title: 'claudetop', message: `Paired with ${phone.name}`, detail: 'The little Claude on your phone now follows Claude Code on this PC.' });
+      dialog.showMessageBox({ type: 'info', title: 'claudetop', message: `Paired with ${phone.name}`, detail: 'The little Claude on your phone now follows your AI agents on this PC.' });
     },
   });
   bridge.refresh();
@@ -793,6 +998,17 @@ function menuTemplate() {
       checked: walksOnWindows(),
       enabled: canSeeWindows(),
       click: (item) => setWalkOnWindows(item.checked),
+    },
+    {
+      label: 'Walk on all four edges (spider)',
+      type: 'checkbox',
+      checked: !!config.spiderWalk,
+      click: (item) => {
+        config.spiderWalk = item.checked;
+        saveConfig();
+        pushConfig();
+        if (win) placeWindow();
+      },
     },
     { type: 'separator' },
     {
@@ -897,7 +1113,7 @@ function menuTemplate() {
       label: 'Preview state',
       submenu: [
         {
-          label: 'Live (follow Claude Code)',
+          label: 'Live (follow AI agents)',
           type: 'radio',
           checked: !config.preview,
           click: () => setPreview(null),
@@ -922,16 +1138,32 @@ function menuTemplate() {
       },
     },
     {
-      label: 'Connected to Claude Code',
-      type: 'checkbox',
-      checked: hooksSetup.hooksInstalled(),
-      click: (item) => {
-        try {
-          if (item.checked) hooksSetup.installHooks(hookCommand());
-          else hooksSetup.uninstallHooks();
-        } catch {}
-        rebuildMenus();
-      },
+      label: 'Connected agents',
+      submenu: [
+        ...hooksSetup.agentStatusList().map((a) => ({
+          label: `${a.label}${a.detected ? '' : ' (not detected)'}`,
+          type: 'checkbox',
+          checked: a.installed,
+          enabled: a.detected || a.installed,
+          click: (item) => {
+            try {
+              if (item.checked) hooksSetup.installAgentHooks(a.id, hookCommand());
+              else hooksSetup.uninstallAgentHooks(a.id);
+            } catch {}
+            syncBionicWatcher();
+            pushConfig();
+          },
+        })),
+        { type: 'separator' },
+        {
+          label: 'Connect all detected agents',
+          click: () => {
+            try { hooksSetup.installHooks(hookCommand(), { allDetected: true }); } catch {}
+            syncBionicWatcher();
+            pushConfig();
+          },
+        },
+      ],
     },
     {
       label: (config.phones || []).length ? `Android phone (${config.phones.length} paired)` : 'Android phone',
@@ -1034,8 +1266,8 @@ function setDisplay(id) {
   config.displayId = id;
   config.fixedX = null; // a spot on one screen means nothing on another
   saveConfig();
+  if (spanAll || fullScreen || hasMixedDpi()) placeWindow();
   pushConfig();
-  if (spanAll || fullScreen) placeWindow();
 }
 
 function setPreview(state) {
@@ -1131,14 +1363,14 @@ async function firstRunLinux() {
   if (!isLinux || config.setupDone) return;
   const hint = linux.installHint();
   const detail = [
-    'claudetop adds a few hooks to ~/.claude/settings.json so it can see what Claude Code is doing. ' +
-      'You can change this later from its right-click menu.',
+    'claudetop installs hooks/plugins for detected coding agents (Claude Code, Antigravity, Qwen Code, DeepSeek Harness, Hermes) so it can see what they are doing. ' +
+      'You can toggle individual agents later from its right-click menu.',
     hint ? `\nSome features need tools that aren't installed. ${hint}` : '',
   ].join('');
   const { response, checkboxChecked } = await dialog.showMessageBox({
     type: 'question',
     title: 'claudetop',
-    message: 'Connect claudetop to Claude Code?',
+    message: 'Connect claudetop to your AI coding agents?',
     detail,
     buttons: ['Connect', 'Not now'],
     defaultId: 0,
@@ -1146,7 +1378,7 @@ async function firstRunLinux() {
     checkboxLabel: 'Turn Claude into Agent 47 (suit, red tie, barcode)',
   });
   if (response === 0) {
-    try { hooksSetup.installHooks(hookCommand()); } catch {}
+    try { hooksSetup.installHooks(hookCommand(), { allDetected: true }); } catch {}
   }
   if (checkboxChecked) config.hat = 'agent47';
   config.setupDone = true;
@@ -1171,6 +1403,44 @@ ipcMain.on('show-menu', () => {
   Menu.buildFromTemplate(menuTemplate()).popup({ window: win });
 });
 
+// ---------- Bionic SQLite watcher (external Node >=22 with node:sqlite) ----------
+let bionicWatcher = null;
+let bionicRetry = null;
+
+function resolveNodeExe() {
+  const winDefault = path.join(process.env.ProgramFiles || 'C:\\Program Files', 'nodejs', 'node.exe');
+  if (process.platform === 'win32' && fs.existsSync(winDefault)) return winDefault;
+  return 'node';
+}
+
+function syncBionicWatcher() {
+  clearTimeout(bionicRetry);
+  const enabled = !app.isQuitting && hooksSetup.connectedAgentIds().includes('bionic') && fs.existsSync(hooksSetup.BIONIC_WATCH_DEST);
+  if (!enabled) {
+    if (bionicWatcher) {
+      const old = bionicWatcher;
+      bionicWatcher = null;
+      try { old.kill(); } catch {}
+    }
+    return;
+  }
+  if (bionicWatcher) return;
+  try {
+    const child = spawn(resolveNodeExe(), [hooksSetup.BIONIC_WATCH_DEST], { windowsHide: true, stdio: 'ignore' });
+    bionicWatcher = child;
+    child.on('error', () => {
+      if (bionicWatcher === child) bionicWatcher = null;
+    });
+    child.on('exit', () => {
+      if (bionicWatcher !== child) return;
+      bionicWatcher = null;
+      if (!app.isQuitting && hooksSetup.connectedAgentIds().includes('bionic')) {
+        bionicRetry = setTimeout(syncBionicWatcher, 5000);
+      }
+    });
+  } catch {}
+}
+
 // ---------- lifecycle ----------
 if (!app.requestSingleInstanceLock()) {
   app.quit();
@@ -1186,6 +1456,7 @@ if (!app.requestSingleInstanceLock()) {
     if (snoozeLeft > 0) snoozeTimer = setTimeout(rebuildMenus, snoozeLeft + 1000);
     watchSessions();
     watchFocus();
+    syncBionicWatcher();
     tray = new Tray(trayIcon());
     tray.setToolTip(`claudetop\n${recapText()}`);
     tray.on('click', () => tray.popUpContextMenu());
@@ -1199,6 +1470,8 @@ if (!app.requestSingleInstanceLock()) {
   app.on('window-all-closed', () => app.quit());
   app.on('before-quit', () => {
     app.isQuitting = true;
+    clearTimeout(bionicRetry);
+    if (bionicWatcher) { try { bionicWatcher.kill(); } catch {} bionicWatcher = null; }
     if (focusWatcher) (isLinux ? focusWatcher.stop() : focusWatcher.kill());
     if (bridge) bridge.stop();
   });

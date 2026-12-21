@@ -1,20 +1,34 @@
 # claudetop
 
-A little pixel Claude that lives at the bottom of your screen and shows what Claude Code is doing.
+A little pixel Claude that lives on your screen edges and shows what your AI coding agents are doing (Claude Code, Antigravity, Qwen Code, DeepSeek Harness, Hermes Agent, and Bionic).
+
+See [CHANGELOG.md](CHANGELOG.md) for the `0.10.2` release notes and version history.
 
 | State | What Claude does |
 |---|---|
 | **Working** | walks around (or taps away in place) with a "Working…" bubble |
-| **Needs you** | bounces and waves: Claude is waiting on a permission or question |
+| **Needs you** | bounces and waves: an agent is waiting on a permission or question |
 | **Done** | hops and says "Done! ✓" until you've seen it (see below) |
 | **Out of credits** | turns grey and deflates (billing / usage-limit errors); hover to see when the limit resets |
 | **Tokens are back** | when that reset time passes: a jolt of colour, then it glows with charge until you look |
 | **Resting** | sits down and snoozes |
 
-**When "Done" goes back to resting:** if you're already in the Claude Code window when it
+**When "Done" goes back to resting:** if you're already in the active agent window when it
 finishes, after 10 seconds. If you're somewhere else, it keeps saying "Done!" until you switch to
-Claude Code, then rests 5 seconds later. A terminal tab counts as Claude Code when it belongs to
-the session or its title looks like a Claude Code title (`✳ topic`, `◑ topic`, or contains "Claude").
+it, then rests 5 seconds later. Both CLI sessions (Claude Code, Qwen Code, `dsh`, Hermes, Bionic)
+and desktop agent windows (including Antigravity and DeepSeek Harness) are detected automatically.
+
+## Multi-agent support
+
+Right-click Claude (or the tray icon) and check **AI agents / hooks** to connect or inspect all
+detected agents:
+
+- **Claude Code** (`hooks/report.js` via `~/.claude/settings.json`)
+- **Antigravity** (`hooks/report.js` via `~/.gemini/config/hooks.json`)
+- **Qwen Code** (`hooks/report.js` via `~/.qwen/settings.json`)
+- **DeepSeek Harness (`dsh`)** (`hooks/dsh-plugin.mjs` in `~/.dsh/plugins/`)
+- **Hermes Agent** (`hooks/hermes-plugin/` in `~/.hermes/plugins/`)
+- **Bionic** (`hooks/bionic-watch.js` watcher)
 
 ## Extras (right-click menu)
 
@@ -25,10 +39,8 @@ the session or its title looks like a Claude Code title (`✳ topic`, `◑ topic
   miner hat with a headlamp: a miner digs down and tunnels instead of walking long distances.
   Or go full **Agent 47**: black suit, red tie, barcode, sneaking at 47 px/s, and his own lines
   ("On a contract…", "Mission accomplished.").
-- **Watch TV when you watch videos**: while a video plays, Claude sits down in front of a little
-  TV. If Claude Code finishes mid-show, it jumps up and kicks the TV across all your screens.
-- **Dance to music**: when music plays (Spotify and other music apps, or anything incl. browser
-  videos), Claude puts on headphones and dances with colourful notes floating around.
+- **Watch TV when you watch videos**: while a video plays (browser or desktop video players such as VLC and mpv, separated from music via SMTC `PlaybackType` and WASAPI audio probing), Claude drops down to the bottom and sits in front of a little TV. If an agent finishes mid-show, it jumps up and kicks the TV across all your screens.
+- **Dance to music**: when music plays (Spotify and other music apps), Claude puts on headphones, dances with colourful notes floating around, and keeps walking/climbing (including along all four edges when spider walk is enabled). Only watching TV/movies grounds it on the bottom.
 - **Cry when you open another AI**: switch to ChatGPT, Gemini, Copilot, Perplexity, Grok, DeepSeek
   or friends (browser tab or app) and Claude bursts into tears for a few seconds. Once a minute at most.
 - **Click to jump**: click the little Claude to bring up the terminal or editor its session runs in.
@@ -77,6 +89,9 @@ the session or its title looks like a Claude Code title (`✳ topic`, `◑ topic
   maximized, walks along their tops, rides along when you drag one, bumps into taller ones, and
   falls off the edge (or when you close the window). Without a taskbar, it stands on the bottom
   edge of the screen.
+- **Walk on all four edges (spider)**: toggle in the right-click menu to crawl up the left/right edges
+  and upside down across the ceiling with corner turns and edge-oriented bubbles and notes.
+- **Auto-hide taskbar & multi-monitor DPI tracking**: on Windows, Claude follows hiding taskbars smoothly up and down across mixed-DPI multi-display setups.
 
 ## Lock-in mode
 
@@ -91,16 +106,16 @@ It only reads window and tab titles, never what's on screen.
 
 ## Install
 
-Run `claudetop Setup <version>.exe`. The wizard asks where to install and offers a desktop
-shortcut, connecting to Claude Code (adds hooks to `~/.claude/settings.json`), and starting with
-Windows. Uninstalling from Windows Settings removes the hooks again.
+Run `claudetop-Setup-<version>.exe` (Windows 10/11). The wizard asks where to install and offers a
+desktop shortcut, connecting your detected AI agents, and starting with Windows. Uninstalling from
+Windows Settings removes the hooks again.
 
 The installer isn't code-signed, so Windows SmartScreen may say "Windows protected your PC":
 click **More info → Run anyway**.
 
 ## Linux
 
-AppImage, .deb and Arch Linux (`.pkg.tar.xz`) builds are attached to every release (built by `.github/workflows/linux.yml`
+AppImage, `.deb` and Arch Linux (`.pkg.tar.xz`) builds are attached to every release (built by `.github/workflows/linux.yml`
 when a release is published). See `website/linux.html` for install steps. It works best on X11
 and on Hyprland, which tells claudetop about every window (`src/platform-hyprland.js`, over its
 IPC socket): there it floats and pins itself on every workspace and stands on a bottom bar like
@@ -131,7 +146,8 @@ npm run dist:android    # -> dist/claudetop-<version>.apk (needs the Android SDK
 ```
 
 The release key (`android/claudetop-release.jks` and `android/keystore.properties`) is not in the
-repository. Keep a backup: phones only take updates signed with the same key.
+repository. Release builds are also automated via `.github/workflows/android.yml` when a release is
+published. Keep a backup of your keystore: phones only take updates signed with the same key.
 
 ## Build the installer
 
@@ -146,7 +162,7 @@ If the build fails with "Cannot create symbolic link", turn on Windows Developer
 
 ## Website
 
-Live at https://benceandrastoth-ply.github.io/claudetop/ (GitHub Pages; `website/` is published
+Live at https://abduasii.github.io/claudetop/ (GitHub Pages; `website/` is published
 by `.github/workflows/pages.yml` on every push that changes it).
 
 - **Branding:** name, tagline, colours, your name and links all live in `website/brand.js`.
@@ -173,8 +189,9 @@ npm start
 
 ## How it works
 
-`hooks/report.js` runs on Claude Code hook events and writes one small JSON file per session to
-`~/.claude/claudetop/sessions/`. The Electron app watches that folder and picks the most important
-state across all sessions: needs you > working > latest of (out of credits / done / error) > resting.
+Agent hooks and watchers (`hooks/report.js`, `hooks/dsh-plugin.mjs`, `hooks/hermes-plugin/`,
+`hooks/bionic-watch.js`) write one small JSON file per session to `~/.claude/claudetop/sessions/`.
+The Electron app watches that folder and picks the most important state across all active sessions:
+needs you > working > latest of (out of credits / done / error) > resting.
 
 Remove the hooks with `npm run uninstall-hooks`.

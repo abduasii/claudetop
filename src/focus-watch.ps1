@@ -10,6 +10,7 @@
 Add-Type -ReferencedAssemblies Accessibility @"
 using System;
 using System.Text;
+using System.Diagnostics;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using Accessibility;
@@ -19,7 +20,7 @@ public static class Fg {
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int max);
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out Rect rect);
-  [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
   [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr hWnd, int cmd);
   [DllImport("user32.dll")] static extern bool IsIconic(IntPtr hWnd);
   [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr hWnd);
@@ -31,6 +32,205 @@ public static class Fg {
     keybd_event(0x12, 0, 0, UIntPtr.Zero);
     keybd_event(0x12, 0, 2, UIntPtr.Zero);
     SetForegroundWindow(hWnd);
+  }
+}
+// Tracks Windows auto-hide taskbars (primary + secondary) in Per-Monitor V2 coordinates so
+// claudetop rises and falls cleanly with them without blocking cursor edge reveal.
+public static class Taskbar {
+  [StructLayout(LayoutKind.Sequential)] public struct MONITORINFO {
+    public int cbSize; public Fg.Rect rcMonitor; public Fg.Rect rcWork; public uint dwFlags;
+  }
+  [StructLayout(LayoutKind.Sequential)] public struct APPBARDATA {
+    public uint cbSize; public IntPtr hWnd; public uint uCallbackMessage; public uint uEdge; public Fg.Rect rc; public int lParam;
+  }
+  delegate bool EnumProc(IntPtr h, IntPtr l);
+  delegate bool MonProc(IntPtr hMon, IntPtr hdc, ref Fg.Rect lprc, IntPtr lParam);
+  [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc f, IntPtr l);
+  [DllImport("user32.dll")] static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr lprc, MonProc lpfn, IntPtr lParam);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern IntPtr FindWindow(string cls, string title);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder sb, int max);
+  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll")] static extern bool GetMonitorInfo(IntPtr hMon, ref MONITORINFO lpmi);
+  [DllImport("shell32.dll")] static extern uint SHAppBarMessage(uint dwMessage, ref APPBARDATA pData);
+  [DllImport("user32.dll")] static extern IntPtr SetProcessDpiAwarenessContext(IntPtr dpiContext);
+
+  static bool autoHide = false;
+  static List<KeyValuePair<IntPtr, bool>> trays = new List<KeyValuePair<IntPtr, bool>>();
+  static List<MONITORINFO> monitors = new List<MONITORINFO>();
+  static long lastScanMs = -1;
+
+  public static bool IsAutoHide { get { return autoHide; } }
+
+  public static void EnableDpi() {
+    try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch {}
+  }
+
+  static long IntersectArea(Fg.Rect a, Fg.Rect b) {
+    long w = Math.Max(0, Math.Min(a.Right, b.Right) - Math.Max(a.Left, b.Left));
+    long h = Math.Max(0, Math.Min(a.Bottom, b.Bottom) - Math.Max(a.Top, b.Top));
+    return w * h;
+  }
+
+  static int MatchMonitor(Fg.Rect r, bool isPrimaryTray) {
+    int bestIdx = -1;
+    long bestScore = -1;
+    for (int i = 0; i < monitors.Count; i++) {
+      bool mPri = (monitors[i].dwFlags & 1) != 0;
+      if (monitors.Count > 1 && isPrimaryTray != mPri) continue;
+      var m = monitors[i].rcMonitor;
+      long score = IntersectArea(r, m);
+      if (r.Right > m.Left && r.Left < m.Right &&
+          (Math.Abs(r.Top - m.Bottom) <= 8 || Math.Abs(r.Bottom - m.Top) <= 8 ||
+           Math.Abs(r.Bottom - m.Bottom) <= 4 || Math.Abs(r.Top - m.Top) <= 4)) {
+        score += 10000000L;
+      }
+      if (r.Bottom > m.Top && r.Top < m.Bottom &&
+          (Math.Abs(r.Left - m.Right) <= 8 || Math.Abs(r.Right - m.Left) <= 8 ||
+           Math.Abs(r.Left - m.Left) <= 4 || Math.Abs(r.Right - m.Right) <= 4)) {
+        score += 10000000L;
+      }
+      if (score > bestScore) { bestScore = score; bestIdx = i; }
+    }
+    return bestIdx;
+  }
+
+  static void RefreshMeta() {
+    var abd = new APPBARDATA();
+    abd.cbSize = (uint)Marshal.SizeOf(typeof(APPBARDATA));
+    uint st = 0;
+    try { st = SHAppBarMessage(4, ref abd); } catch {}
+    autoHide = (st & 1) != 0;
+    trays.Clear();
+    monitors.Clear();
+    if (!autoHide) return;
+    EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, (IntPtr hm, IntPtr hdc, ref Fg.Rect lprc, IntPtr lp) => {
+      var mi = new MONITORINFO();
+      mi.cbSize = Marshal.SizeOf(typeof(MONITORINFO));
+      if (GetMonitorInfo(hm, ref mi)) monitors.Add(mi);
+      return true;
+    }, IntPtr.Zero);
+    var main = FindWindow("Shell_TrayWnd", null);
+    if (main != IntPtr.Zero) trays.Add(new KeyValuePair<IntPtr, bool>(main, true));
+    var sb = new StringBuilder(64);
+    EnumWindows((h, l) => {
+      sb.Clear();
+      GetClassName(h, sb, 64);
+      if (sb.ToString() == "Shell_SecondaryTrayWnd") trays.Add(new KeyValuePair<IntPtr, bool>(h, false));
+      return true;
+    }, IntPtr.Zero);
+  }
+
+  public static string Snapshot(long nowMs) {
+    if (lastScanMs < 0 || nowMs - lastScanMs >= 500) {
+      lastScanMs = nowMs;
+      RefreshMeta();
+    }
+    if (!autoHide) return "0";
+    var sb = new StringBuilder("1\t");
+    bool any = false;
+    foreach (var kv in trays) {
+      if (!IsWindowVisible(kv.Key)) continue;
+      Fg.Rect r;
+      if (!Fg.GetWindowRect(kv.Key, out r)) continue;
+      int idx = MatchMonitor(r, kv.Value);
+      if (idx < 0) continue;
+      var m = monitors[idx].rcMonitor;
+      bool mPri = (monitors[idx].dwFlags & 1) != 0;
+      if (any) sb.Append(';');
+      sb.Append(r.Left).Append(',').Append(r.Top).Append(',').Append(r.Right).Append(',').Append(r.Bottom)
+        .Append('|')
+        .Append(m.Left).Append(',').Append(m.Top).Append(',').Append(m.Right).Append(',').Append(m.Bottom)
+        .Append('|')
+        .Append(mPri ? '1' : '0');
+      any = true;
+    }
+    return any ? sb.ToString() : "1\t";
+  }
+}
+// Detects active audio sessions from desktop video players (e.g. VLC, Windows Media Player,
+// mpv, MPC-HC, PotPlayer, ffplay) that don't always publish to Windows SMTC.
+public static class AudioProbe {
+  [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")] class MMDeviceEnumerator {}
+  [ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  interface IMMDeviceEnumerator {
+    int EnumAudioEndpoints(int dataFlow, int stateMask, out IntPtr ppDevices);
+    int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice ppEndpoint);
+  }
+  [ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  interface IMMDevice {
+    int Activate([MarshalAs(UnmanagedType.LPStruct)] Guid iid, int dwClsCtx, IntPtr pActivationParams, [MarshalAs(UnmanagedType.IUnknown)] out object ppInterface);
+  }
+  [ComImport, Guid("77AA99A0-1BD6-484F-8BC7-2C654C9A9B6F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  interface IAudioSessionManager2 {
+    int GetAudioSessionControl(IntPtr AudioSessionGuid, int StreamFlags, out IntPtr SessionControl);
+    int GetSimpleAudioVolume(IntPtr AudioSessionGuid, int StreamFlags, out IntPtr AudioVolume);
+    int GetSessionEnumerator(out IAudioSessionEnumerator SessionEnum);
+  }
+  [ComImport, Guid("E2F5BB11-0570-40CA-ACDD-3AA01277DEE8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  interface IAudioSessionEnumerator {
+    int GetCount(out int SessionCount);
+    int GetSession(int SessionCount, out IAudioSessionControl2 Session);
+  }
+  [ComImport, Guid("BFB7FF88-7239-4FC9-8FA2-07C950BE9C6D"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  interface IAudioSessionControl2 {
+    int GetState(out int pRetVal);
+    int GetDisplayName([MarshalAs(UnmanagedType.LPWStr)] out string pRetVal);
+    int SetDisplayName([MarshalAs(UnmanagedType.LPWStr)] string Value, Guid EventContext);
+    int GetIconPath([MarshalAs(UnmanagedType.LPWStr)] out string pRetVal);
+    int SetIconPath([MarshalAs(UnmanagedType.LPWStr)] string Value, Guid EventContext);
+    int GetGroupingParam(out Guid pRetVal);
+    int SetGroupingParam(Guid Override, Guid EventContext);
+    int RegisterAudioSessionNotification(IntPtr NewNotifications);
+    int UnregisterAudioSessionNotification(IntPtr NewNotifications);
+    int GetSessionIdentifier([MarshalAs(UnmanagedType.LPWStr)] out string pRetVal);
+    int GetSessionInstanceIdentifier([MarshalAs(UnmanagedType.LPWStr)] out string pRetVal);
+    int GetProcessId(out uint pRetVal);
+  }
+
+  static readonly HashSet<string> VideoApps = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
+    "vlc", "mpv", "mpvnet", "mpc-hc", "mpc-hc64", "mpc-be", "mpc-be64",
+    "potplayermini64", "potplayermini", "wmplayer", "ffplay", "smplayer", "celluloid", "kmplayer"
+  };
+
+  public static string ActiveVideoPlayer() {
+    IMMDeviceEnumerator en = null;
+    IMMDevice dev = null;
+    IAudioSessionManager2 mgr = null;
+    IAudioSessionEnumerator sesEnum = null;
+    try {
+      en = (IMMDeviceEnumerator)(new MMDeviceEnumerator());
+      if (en.GetDefaultAudioEndpoint(0, 1, out dev) != 0 || dev == null) return "";
+      object mgrObj;
+      if (dev.Activate(new Guid("77AA99A0-1BD6-484F-8BC7-2C654C9A9B6F"), 1, IntPtr.Zero, out mgrObj) != 0 || mgrObj == null) return "";
+      mgr = (IAudioSessionManager2)mgrObj;
+      if (mgr.GetSessionEnumerator(out sesEnum) != 0 || sesEnum == null) return "";
+      int count = 0;
+      sesEnum.GetCount(out count);
+      for (int i = 0; i < count; i++) {
+        IAudioSessionControl2 c = null;
+        try {
+          if (sesEnum.GetSession(i, out c) != 0 || c == null) continue;
+          int st = 0;
+          if (c.GetState(out st) != 0 || st != 1) continue; // 1 = AudioSessionStateActive
+          uint pid = 0;
+          c.GetProcessId(out pid);
+          if (pid == 0) continue;
+          using (var p = Process.GetProcessById((int)pid)) {
+            if (!VideoApps.Contains(p.ProcessName)) continue;
+            string title = (p.MainWindowTitle ?? "").Replace('\t', ' ').Trim();
+            return p.ProcessName + "\t" + title;
+          }
+        } catch {} finally {
+          if (c != null) try { Marshal.ReleaseComObject(c); } catch {}
+        }
+      }
+    } catch {} finally {
+      if (sesEnum != null) try { Marshal.ReleaseComObject(sesEnum); } catch {}
+      if (mgr != null) try { Marshal.ReleaseComObject(mgr); } catch {}
+      if (dev != null) try { Marshal.ReleaseComObject(dev); } catch {}
+      if (en != null) try { Marshal.ReleaseComObject(en); } catch {}
+    }
+    return "";
   }
 }
 // Where's the active tab? Browsers expose their tab strip through MSAA: walk the browser's
@@ -156,10 +356,18 @@ $lastWindows = $null
 $shell = New-Object -ComObject WScript.Shell
 $cooldownUntil = [DateTime]::MinValue
 
+[Taskbar]::EnableDpi()
+
+$sw = [System.Diagnostics.Stopwatch]::StartNew()
+$lastHeavyMs = -250L
+$lastMediaMs = -1000L
+$lastSlowMs = -5000L
+$lastTaskbar = $null
 $last = $null
 $names = @{}
 $sb = New-Object System.Text.StringBuilder 512
 while ($true) {
+  $nowMs = $sw.ElapsedMilliseconds
   $hwnd = [Fg]::GetForegroundWindow()
   $fgPid = [uint32]0
   [void][Fg]::GetWindowThreadProcessId($hwnd, [ref]$fgPid)
@@ -182,14 +390,32 @@ while ($true) {
     $last = $line
   }
 
-  if ($lockIn -and [DateTime]::Now -gt $cooldownUntil -and
-      $browsers -contains $names[$fgPid].ToLower() -and $title -match $blocklist) {
-    $wr = New-Object Fg+Rect
-    [void][Fg]::GetWindowRect($hwnd, [ref]$wr)
-    $tab = [Tabs]::Active($hwnd)
-    [Console]::Out.WriteLine("LOCKIN`t$hwnd`t$($wr.Left),$($wr.Top),$($wr.Right),$($wr.Bottom)`t$tab")
+  $tb = [Taskbar]::Snapshot($nowMs)
+  if ($tb -ne $lastTaskbar) {
+    [Console]::Out.WriteLine("TASKBAR`t$tb")
     [Console]::Out.Flush()
-    $cooldownUntil = [DateTime]::Now.AddSeconds(12) # claudetop is busy with its animation
+    $lastTaskbar = $tb
+  }
+
+  if ($nowMs - $lastHeavyMs -ge 250) {
+    $lastHeavyMs = $nowMs
+    if ($lockIn -and [DateTime]::Now -gt $cooldownUntil -and
+        $browsers -contains $names[$fgPid].ToLower() -and $title -match $blocklist) {
+      $wr = New-Object Fg+Rect
+      [void][Fg]::GetWindowRect($hwnd, [ref]$wr)
+      $tab = [Tabs]::Active($hwnd)
+      [Console]::Out.WriteLine("LOCKIN`t$hwnd`t$($wr.Left),$($wr.Top),$($wr.Right),$($wr.Bottom)`t$tab")
+      [Console]::Out.Flush()
+      $cooldownUntil = [DateTime]::Now.AddSeconds(12) # claudetop is busy with its animation
+    }
+    if ($walkWindows) {
+      $wl = [Wins]::List($ownPid)
+      if ($wl -ne $lastWindows) {
+        [Console]::Out.WriteLine("WINDOWS`t$wl")
+        [Console]::Out.Flush()
+        $lastWindows = $wl
+      }
+    }
   }
 
   # "close <hwnd>": Ctrl+W, but only if that same window is still in front.
@@ -200,27 +426,47 @@ while ($true) {
       if ([Fg]::GetForegroundWindow() -eq [IntPtr][long]$Matches[1]) { $shell.SendKeys('^w') }
       $cooldownUntil = [DateTime]::Now.AddSeconds(1.5)
     }
-    # "focus <pid,pid,...>": bring up the first of these processes that has a window (the
-    # session's terminal or editor). Failing that, a terminal showing a Claude Code tab.
-    if ($cmd -match '^focus ([\d,]*)') {
+    # "focus <pid,pid,...>[\t<agent>]": bring up the first of these processes that has a window (the
+    # session's terminal, IDE, or agent app). Failing that, fall back to a matching window/tab.
+    if ($cmd -match '^focus ([\d,]*)(?:\t([^\r\n]*))?') {
+      $pidStr = $Matches[1]
+      $agent = if ($Matches[2]) { $Matches[2].Trim() } else { '' }
       $target = [IntPtr]::Zero
-      foreach ($p in ($Matches[1] -split ',' | Where-Object { $_ })) {
+      foreach ($p in ($pidStr -split ',' | Where-Object { $_ })) {
         try { $h = (Get-Process -Id ([int]$p) -ErrorAction Stop).MainWindowHandle } catch { continue }
         if ($h -ne [IntPtr]::Zero) { $target = $h; break }
       }
       if ($target -eq [IntPtr]::Zero) {
-        $hit = Get-Process -Name WindowsTerminal, Code, Cursor, Windsurf -ErrorAction SilentlyContinue |
-          Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero -and $_.MainWindowTitle -match '^[^\p{L}\p{N}\s]\s|claude' } |
-          Select-Object -First 1
-        if ($hit) { $target = $hit.MainWindowHandle }
+        $hostNames = @('WindowsTerminal', 'Code', 'Cursor', 'Windsurf')
+        $titlePattern = '^[^\p{L}\p{N}\s]\s|claude'
+        $procNames = @('Claude')
+        switch ($agent) {
+          'antigravity' { $procNames = @('Antigravity'); $titlePattern = 'antigravity|agy' }
+          'dsh'         { $procNames = @('DeepSeek Harness'); $titlePattern = 'deepseek|\bdsh\b' }
+          'bionic'      { $procNames = @('Bionic'); $titlePattern = 'bionic' }
+          'qwen'        { $procNames = @(); $titlePattern = 'qwen' }
+          'hermes'      { $procNames = @(); $titlePattern = 'hermes' }
+        }
+        if ($procNames.Count -gt 0) {
+          $hit = Get-Process -Name $procNames -ErrorAction SilentlyContinue |
+            Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero } |
+            Select-Object -First 1
+          if ($hit) { $target = $hit.MainWindowHandle }
+        }
+        if ($target -eq [IntPtr]::Zero) {
+          $hit = Get-Process -Name $hostNames -ErrorAction SilentlyContinue |
+            Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero -and $_.MainWindowTitle -match $titlePattern } |
+            Select-Object -First 1
+          if ($hit) { $target = $hit.MainWindowHandle }
+        }
       }
       if ($target -ne [IntPtr]::Zero) { [Fg]::Bring($target) }
     }
   }
 
-  $tick++
   # "HITMAN`t<0|1>" when a Hitman game starts or quits (checked every 5s).
-  if ($tick % 20 -eq 1) {
+  if ($nowMs - $lastSlowMs -ge 5000) {
+    $lastSlowMs = $nowMs
     $h = [bool](Get-Process -Name $hitmanNames -ErrorAction SilentlyContinue)
     if ($h -ne $lastHitman) {
       [Console]::Out.WriteLine("HITMAN`t$([int]$h)")
@@ -237,17 +483,32 @@ while ($true) {
       $lastMic = $mic
     }
   }
-  if ($media -and $tick % 4 -eq 0) {
+  if ($nowMs - $lastMediaMs -ge 1000) {
+    $lastMediaMs = $nowMs
     $m = "MEDIA`t0"
-    try {
-      foreach ($s in $media.GetSessions()) {
-        if ($s.GetPlaybackInfo().PlaybackStatus.ToString() -ne 'Playing') { continue }
-        $p = Await ($s.TryGetMediaPropertiesAsync()) $propsType
-        $clean = { param($v) "$v" -replace "`t", ' ' }
-        $m = "MEDIA`t1`t$($s.SourceAppUserModelId)`t$(& $clean $p.Artist)`t$(& $clean $p.Title)`t$(& $clean $p.AlbumTitle)"
-        break
+    if ($media) {
+      try {
+        foreach ($s in $media.GetSessions()) {
+          if ($s.GetPlaybackInfo().PlaybackStatus.ToString() -ne 'Playing') { continue }
+          $p = Await ($s.TryGetMediaPropertiesAsync()) $propsType
+          $clean = { param($v) "$v" -replace "`t", ' ' }
+          $pbType = ''
+          try { $pbType = $p.PlaybackType.ToString() } catch {}
+          $m = "MEDIA`t1`t$($s.SourceAppUserModelId)`t$(& $clean $p.Artist)`t$(& $clean $p.Title)`t$(& $clean $p.AlbumTitle)`t$pbType"
+          break
+        }
+      } catch {}
+    }
+    if ($m -eq "MEDIA`t0") {
+      $vp = [AudioProbe]::ActiveVideoPlayer()
+      if ($vp) {
+        $parts = $vp -split "`t", 2
+        $vpApp = $parts[0]
+        $vpTitle = $parts[1] -replace '\s+-\s+(VLC media player|mpv|Media Player Classic.*|PotPlayer|Windows Media Player)$', ''
+        $vpType = if ($vpTitle -match '\.(mp3|flac|wav|ogg|opus|aac|m4a|wma|aiff|alac)\b') { 'Music' } else { 'Video' }
+        $m = "MEDIA`t1`t$vpApp`t`t$vpTitle`t`t$vpType"
       }
-    } catch {}
+    }
     if ($m -ne $lastMedia) {
       [Console]::Out.WriteLine($m)
       [Console]::Out.Flush()
@@ -255,14 +516,5 @@ while ($true) {
     }
   }
 
-  if ($walkWindows) {
-    $wl = [Wins]::List($ownPid)
-    if ($wl -ne $lastWindows) {
-      [Console]::Out.WriteLine("WINDOWS`t$wl")
-      [Console]::Out.Flush()
-      $lastWindows = $wl
-    }
-  }
-
-  Start-Sleep -Milliseconds 250
+  Start-Sleep -Milliseconds $(if ([Taskbar]::IsAutoHide) { 30 } else { 200 })
 }

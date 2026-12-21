@@ -27,7 +27,7 @@ html, body {
 #claude.dragging { cursor: grabbing; }
 
 /* ---------- sprite ---------- */
-.sprite { position: relative; z-index: 1; transition: filter 0.6s; }
+.sprite { position: relative; z-index: 1; transition: filter 0.6s; transform-origin: 48px 30px; }
 .sprite.flip { transform: scaleX(-1); }
 .bob { transform-origin: 50% 100%; }
 svg { display: block; overflow: visible; }
@@ -303,8 +303,8 @@ svg .eyes-happy rect { fill: var(--ink); }
 @keyframes note {
   0% { transform: translate(0, 0) rotate(0) scale(0.6); opacity: 0; }
   15% { opacity: 1; }
-  50% { transform: translate(calc(var(--dx) * 0.5), -40px) rotate(-15deg) scale(1); }
-  100% { transform: translate(var(--dx), -85px) rotate(15deg) scale(1.1); opacity: 0; }
+  50% { transform: translate(calc(var(--dx, 0px) * 0.5), calc(var(--dy, -85px) * 0.47)) rotate(-15deg) scale(1); }
+  100% { transform: translate(var(--dx, 0px), var(--dy, -85px)) rotate(15deg) scale(1.1); opacity: 0; }
 }
 
 /* lock-in: a big leap with a shake, eyes wide open whatever the state */
@@ -850,6 +850,41 @@ svg .suit .barcode, svg .suit .brow47 { fill: var(--ink); }
 .info b { color: #f0a78c; }
 .info .muted { color: #a8a39a; }
 #claude.hover:not(.dragging) .info { opacity: 1; }
+
+/* ---------- four-edge spider walk (keep shadows pinned to wall, bubbles/info upright & inward) ---------- */
+#claude.edge-top .shadow { top: -3px; bottom: auto; }
+#claude.edge-top .bubble { bottom: auto; top: 74px; }
+#claude.edge-top.nocredit .bubble { top: 64px; }
+#claude.edge-top .bubble::after { top: -7px; bottom: auto; transform: translateX(-50%) rotate(-135deg); }
+#claude.edge-top .info { bottom: auto; top: 108px; }
+#claude.edge-top .zzz { bottom: auto; top: 44px; }
+#claude.edge-top .notes { bottom: auto; top: 20px; }
+#claude.edge-top .notes span { bottom: auto; top: 0; --dy: 85px; }
+
+#claude.edge-right .shadow { left: auto; right: 15px; top: 50%; bottom: auto; width: 6px; height: 68px; transform: translateY(-50%); }
+#claude.edge-right .bubble { bottom: auto; top: 50%; left: auto; right: 78px; transform: translateY(-50%); }
+#claude.edge-right .bubble::after { left: auto; right: -7px; top: 50%; bottom: auto; transform: translateY(-50%) rotate(-45deg); }
+#claude.edge-right .info { bottom: auto; top: 50%; left: auto; right: 86px; transform: translateY(-50%); }
+#claude.edge-right .zzz { left: -12px; bottom: 20px; }
+#claude.edge-right .notes { left: 26px; bottom: 10px; width: 40px; height: 40px; }
+#claude.edge-right .notes span { left: 0; bottom: 10px; --dy: -24px; }
+#claude.edge-right .notes span:nth-child(odd) { --dx: -68px; }
+#claude.edge-right .notes span:nth-child(even) { --dx: -84px; }
+
+#claude.edge-left .shadow { left: 15px; right: auto; top: 50%; bottom: auto; width: 6px; height: 68px; transform: translateY(-50%); }
+#claude.edge-left .bubble { bottom: auto; top: 50%; left: 78px; transform: translateY(-50%); }
+#claude.edge-left .bubble::after { left: -7px; top: 50%; bottom: auto; transform: translateY(-50%) rotate(135deg); }
+#claude.edge-left .info { bottom: auto; top: 50%; left: 86px; transform: translateY(-50%); }
+#claude.edge-left .zzz { left: 74px; bottom: 20px; }
+#claude.edge-left .notes { left: 30px; bottom: 10px; width: 40px; height: 40px; }
+#claude.edge-left .notes span { left: 36px; bottom: 10px; --dy: -24px; }
+#claude.edge-left .notes span:nth-child(odd) { --dx: 68px; }
+#claude.edge-left .notes span:nth-child(even) { --dx: 84px; }
+
+#claude.spider-walk.walking .bob { animation: walkbob 0.32s steps(2) infinite; }
+#claude.spider-walk.walking .eyes-open { display: inline; }
+#claude.spider-walk.walking .eyes-closed { display: none; }
+#claude.spider-walk.walking .zzz { display: none; }
 
 /* ---------- propeller crash: tumbles down, lies flat, the hat lands on its head ---------- */
 .fxhat.spinning .prop { animation: spin 0.09s linear infinite; }

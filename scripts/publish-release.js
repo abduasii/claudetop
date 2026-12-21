@@ -1,8 +1,9 @@
 // Publishes the installer from the last `npm run dist`, everywhere, in one go:
 //   npm run release -- --notes "First change; Second change"
 // 1. Creates the GitHub Release (v<version>) with the Windows installer (and the Android app from
-//    `npm run dist:android`, if it's built) attached. Publishing it
-//    starts .github/workflows/linux.yml, which builds the AppImage, .deb and Arch package and attaches them.
+//    `npm run dist:android`, if it's built) attached. Publishing it starts
+//    .github/workflows/linux.yml and .github/workflows/android.yml to build and attach the Linux
+//    packages and Android APK.
 // 2. Puts the version at the top of website/releases.json with all download links.
 // 3. Commits and pushes the release list, which redeploys the website.
 // --local skips GitHub and serves the installer from website/downloads/ instead.
@@ -49,7 +50,10 @@ let linux = null;
 let android = null;
 if (!local) {
   if (!repo) throw new Error('Set "repository" in package.json (github:owner/name).');
-  const gh = fs.existsSync('C:/Program Files/GitHub CLI/gh.exe') ? 'C:/Program Files/GitHub CLI/gh.exe' : 'gh';
+  const gh = [
+    'C:/Program Files/GitHub CLI/gh.exe',
+    path.join(process.env.LOCALAPPDATA || '', 'Programs', 'gh', 'bin', 'gh.exe'),
+  ].find((p) => p && fs.existsSync(p)) || 'gh';
   const tag = `v${version}`;
   const body = releaseNotes.map((n) => `- ${n}`).join('\n') || `claudetop ${version}`;
   let exists = true;
@@ -72,9 +76,9 @@ if (!local) {
   }
   const base = `https://github.com/${repo}/releases/download/${tag}`;
   file = `${base}/${fileName}`;
-  // Built and attached by the Linux workflow a few minutes after the release is published
-  // (names follow "artifactName" in package.json).
-  if (hasApk) android = `${base}/claudetop-${version}.apk`;
+  // Built and attached by .github/workflows/linux.yml and .github/workflows/android.yml after
+  // release creation (or uploaded directly from dist/ above when built locally).
+  android = `${base}/claudetop-${version}.apk`;
   linux = {
     appimage: `${base}/claudetop-${version}-x86_64.AppImage`,
     deb: `${base}/claudetop-${version}-amd64.deb`,
