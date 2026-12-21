@@ -1,5 +1,25 @@
 window.RELEASES = [
   {
+    "version": "0.10.2",
+    "date": "2026-12-21",
+    "file": "https://github.com/abduasii/claudetop/releases/download/v0.10.2/claudetop-Setup-0.10.2.exe",
+    "linux": {
+      "appimage": "https://github.com/abduasii/claudetop/releases/download/v0.10.2/claudetop-0.10.2-x86_64.AppImage",
+      "deb": "https://github.com/abduasii/claudetop/releases/download/v0.10.2/claudetop-0.10.2-amd64.deb",
+      "arch": "https://github.com/abduasii/claudetop/releases/download/v0.10.2/claudetop-0.10.2-x86_64.pkg.tar.xz"
+    },
+    "android": "https://github.com/abduasii/claudetop/releases/download/v0.10.2/claudetop-0.10.2.apk",
+    "size": 82035743,
+    "sha256": "00f2248e053713c8679500b83c522ba053a2cac502076f712e914e244435333c",
+    "notes": [
+      "Multi-agent support for Antigravity, Qwen Code, DeepSeek Harness (dsh), Hermes Agent, and Bionic",
+      "Four-edge spider walk mode (Walk on all four edges) with edge-aligned bubbles, shadows, and music notes",
+      "Keep moving and climbing edges while listening to music, staying at bottom only while watching TV/movies",
+      "External desktop video player detection (VLC, mpv, media players) via SMTC PlaybackType and WASAPI audio probing",
+      "Fixed Windows auto-hide taskbar tracking across mixed-DPI multi-monitor setups"
+    ]
+  },
+  {
     "version": "0.10.1",
     "date": "2026-11-09",
     "file": "https://github.com/benceandrastoth-ply/claudetop/releases/download/v0.10.1/claudetop-Setup-0.10.1.exe",
