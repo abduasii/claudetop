@@ -1,7 +1,7 @@
 window.RELEASES = [
   {
     "version": "0.10.2",
-    "date": "2026-12-21",
+    "date": "2026-12-24",
     "file": "https://github.com/abduasii/claudetop/releases/download/v0.10.2/claudetop-Setup-0.10.2.exe",
     "linux": {
       "appimage": "https://github.com/abduasii/claudetop/releases/download/v0.10.2/claudetop-0.10.2-x86_64.AppImage",
@@ -9,14 +9,15 @@ window.RELEASES = [
       "arch": "https://github.com/abduasii/claudetop/releases/download/v0.10.2/claudetop-0.10.2-x86_64.pkg.tar.xz"
     },
     "android": "https://github.com/abduasii/claudetop/releases/download/v0.10.2/claudetop-0.10.2.apk",
-    "size": 82035743,
-    "sha256": "00f2248e053713c8679500b83c522ba053a2cac502076f712e914e244435333c",
+    "size": 74332439,
+    "sha256": "f79be2d44bcb43485bb979953284f65dd8a118b09e40f3e4599d1cf2280cb527",
     "notes": [
       "Multi-agent support for Antigravity, Qwen Code, DeepSeek Harness (dsh), Hermes Agent, and Bionic",
       "Four-edge spider walk mode (Walk on all four edges) with edge-aligned bubbles, shadows, and music notes",
       "Keep moving and climbing edges while listening to music, staying at bottom only while watching TV/movies",
       "External desktop video player detection (VLC, mpv, media players) via SMTC PlaybackType and WASAPI audio probing",
-      "Fixed Windows auto-hide taskbar tracking across mixed-DPI multi-monitor setups"
+      "Fixed Windows auto-hide taskbar tracking across mixed-DPI multi-monitor setups",
+      "Resource optimizations: low-RAM native C# watcher, on-demand Bionic watcher, smart idle tick pacing, throttled winter snow, and slimmed en-US package"
     ]
   },
   {
