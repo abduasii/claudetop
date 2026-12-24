@@ -7,7 +7,7 @@
 # windows, which hide what's behind them but have no top to stand on) whenever one moves.
 # main.js fills in the __PLACEHOLDERS__ before running this.
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-Add-Type -ReferencedAssemblies Accessibility @"
+$helperCode = @"
 using System;
 using System.Text;
 using System.Diagnostics;
@@ -25,6 +25,11 @@ public static class Fg {
   [DllImport("user32.dll")] static extern bool IsIconic(IntPtr hWnd);
   [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr hWnd);
   [DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
+  [DllImport("kernel32.dll")] static extern bool SetProcessWorkingSetSize(IntPtr hProcess, IntPtr min, IntPtr max);
+  [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+  public static void TrimMemory() {
+    try { SetProcessWorkingSetSize(GetCurrentProcess(), new IntPtr(-1), new IntPtr(-1)); } catch {}
+  }
   // Bring a window to the front. Windows only lets the foreground app do that, unless a key was
   // just pressed: tapping Alt first is the usual way round it.
   public static void Bring(IntPtr hWnd) {
@@ -58,6 +63,10 @@ public static class Taskbar {
   static List<KeyValuePair<IntPtr, bool>> trays = new List<KeyValuePair<IntPtr, bool>>();
   static List<MONITORINFO> monitors = new List<MONITORINFO>();
   static long lastScanMs = -1;
+  static readonly StringBuilder snapSb = new StringBuilder(128);
+  static readonly int[] lastInts = new int[32];
+  static int lastCount = -1;
+  static string cachedSnap = "0";
 
   public static bool IsAutoHide { get { return autoHide; } }
 
@@ -121,30 +130,53 @@ public static class Taskbar {
   }
 
   public static string Snapshot(long nowMs) {
-    if (lastScanMs < 0 || nowMs - lastScanMs >= 500) {
+    if (lastScanMs < 0 || nowMs - lastScanMs >= 4000) {
       lastScanMs = nowMs;
       RefreshMeta();
     }
-    if (!autoHide) return "0";
-    var sb = new StringBuilder("1\t");
-    bool any = false;
-    foreach (var kv in trays) {
+    if (!autoHide) {
+      lastCount = -1;
+      return cachedSnap = "0";
+    }
+    int n = 0;
+    bool changed = lastCount < 0;
+    for (int t = 0; t < trays.Count; t++) {
+      var kv = trays[t];
       if (!IsWindowVisible(kv.Key)) continue;
       Fg.Rect r;
       if (!Fg.GetWindowRect(kv.Key, out r)) continue;
       int idx = MatchMonitor(r, kv.Value);
       if (idx < 0) continue;
       var m = monitors[idx].rcMonitor;
-      bool mPri = (monitors[idx].dwFlags & 1) != 0;
-      if (any) sb.Append(';');
-      sb.Append(r.Left).Append(',').Append(r.Top).Append(',').Append(r.Right).Append(',').Append(r.Bottom)
-        .Append('|')
-        .Append(m.Left).Append(',').Append(m.Top).Append(',').Append(m.Right).Append(',').Append(m.Bottom)
-        .Append('|')
-        .Append(mPri ? '1' : '0');
-      any = true;
+      int pri = (monitors[idx].dwFlags & 1) != 0 ? 1 : 0;
+      if (n + 9 <= lastInts.Length) {
+        if (lastInts[n] != r.Left || lastInts[n + 1] != r.Top || lastInts[n + 2] != r.Right || lastInts[n + 3] != r.Bottom ||
+            lastInts[n + 4] != m.Left || lastInts[n + 5] != m.Top || lastInts[n + 6] != m.Right || lastInts[n + 7] != m.Bottom ||
+            lastInts[n + 8] != pri) {
+          changed = true;
+          lastInts[n] = r.Left; lastInts[n + 1] = r.Top; lastInts[n + 2] = r.Right; lastInts[n + 3] = r.Bottom;
+          lastInts[n + 4] = m.Left; lastInts[n + 5] = m.Top; lastInts[n + 6] = m.Right; lastInts[n + 7] = m.Bottom;
+          lastInts[n + 8] = pri;
+        }
+        n += 9;
+      } else {
+        changed = true;
+      }
     }
-    return any ? sb.ToString() : "1\t";
+    if (!changed && n == lastCount) return cachedSnap;
+    lastCount = n;
+    if (n == 0) return cachedSnap = "1\t";
+    snapSb.Clear();
+    snapSb.Append("1\t");
+    for (int i = 0; i < n; i += 9) {
+      if (i > 0) snapSb.Append(';');
+      snapSb.Append(lastInts[i]).Append(',').Append(lastInts[i + 1]).Append(',').Append(lastInts[i + 2]).Append(',').Append(lastInts[i + 3])
+        .Append('|')
+        .Append(lastInts[i + 4]).Append(',').Append(lastInts[i + 5]).Append(',').Append(lastInts[i + 6]).Append(',').Append(lastInts[i + 7])
+        .Append('|')
+        .Append(lastInts[i + 8] == 1 ? '1' : '0');
+    }
+    return cachedSnap = snapSb.ToString();
   }
 }
 // Detects active audio sessions from desktop video players (e.g. VLC, Windows Media Player,
@@ -319,27 +351,50 @@ public static class Wins {
 }
 "@
 
+$helperDll = '__HELPERDLL__'
+if ($helperDll -and $helperDll -ne '__' + 'HELPERDLL__' -and (Test-Path $helperDll)) {
+  try { [void][Reflection.Assembly]::LoadFrom($helperDll) } catch { Remove-Item $helperDll -Force -ErrorAction SilentlyContinue }
+}
+if (-not ('Fg' -as [Type])) {
+  try {
+    if ($helperDll -and $helperDll -ne '__' + 'HELPERDLL__') {
+      $dllDir = Split-Path -Parent $helperDll
+      if ($dllDir -and !(Test-Path $dllDir)) { New-Item -ItemType Directory -Force $dllDir | Out-Null }
+      Get-ChildItem $dllDir -Filter 'fw-*.dll' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+      Add-Type -ReferencedAssemblies Accessibility -OutputAssembly $helperDll -TypeDefinition $helperCode
+      [void][Reflection.Assembly]::LoadFrom($helperDll)
+    }
+  } catch {}
+  if (-not ('Fg' -as [Type])) {
+    Add-Type -ReferencedAssemblies Accessibility -TypeDefinition $helperCode
+  }
+}
+
 # What's playing, via Windows' media controls (the volume-key popup). Prints
 # "MEDIA`t<0|1>`t<appId>`t<artist>`t<title>`t<album>" when it changes. Optional: if WinRT
 # isn't available, the focus watching still works.
+$enableMedia = '__MEDIA__' -ne '0'
 $media = $null
-try {
-  Add-Type -AssemblyName System.Runtime.WindowsRuntime
-  $asTask = [System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
-    $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and
-    $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
-  } | Select-Object -First 1
-  function Await($op, [Type]$type) {
-    $task = $asTask.MakeGenericMethod($type).Invoke($null, @($op))
-    [void]$task.Wait(2000)
-    $task.Result
-  }
-  $mgrType = [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager, Windows.Media.Control, ContentType = WindowsRuntime]
-  $propsType = [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties, Windows.Media.Control, ContentType = WindowsRuntime]
-  $media = Await ($mgrType::RequestAsync()) $mgrType
-} catch { $media = $null }
+if ($enableMedia) {
+  try {
+    Add-Type -AssemblyName System.Runtime.WindowsRuntime
+    $asTask = [System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+      $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and
+      $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+    } | Select-Object -First 1
+    function Await($op, [Type]$type) {
+      $task = $asTask.MakeGenericMethod($type).Invoke($null, @($op))
+      [void]$task.Wait(2000)
+      $task.Result
+    }
+    $mgrType = [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager, Windows.Media.Control, ContentType = WindowsRuntime]
+    $propsType = [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties, Windows.Media.Control, ContentType = WindowsRuntime]
+    $media = Await ($mgrType::RequestAsync()) $mgrType
+  } catch { $media = $null }
+}
 $lastMedia = $null
 $lastHitman = $null
+$lastBionic = $null
 $lastMic = $null
 $micKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone'
 # Every Hitman game's process name, Codename 47 to World of Assassination.
@@ -353,15 +408,20 @@ $cmdFile = '__CMDFILE__'
 $walkWindows = '__WINDOWS__' -eq '1'
 $ownPid = [uint32]'__OWNPID__'
 $lastWindows = $null
-$shell = New-Object -ComObject WScript.Shell
+$shell = if ($lockIn) { New-Object -ComObject WScript.Shell } else { $null }
 $cooldownUntil = [DateTime]::MinValue
 
 [Taskbar]::EnableDpi()
+[GC]::Collect()
+[GC]::WaitForPendingFinalizers()
+[GC]::Collect()
+[Fg]::TrimMemory()
 
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
 $lastHeavyMs = -250L
-$lastMediaMs = -1000L
+$lastMediaMs = -1500L
 $lastSlowMs = -5000L
+$lastTrimMs = 0L
 $lastTaskbar = $null
 $last = $null
 $names = @{}
@@ -375,8 +435,12 @@ while ($true) {
   [void][Fg]::GetWindowText($hwnd, $sb, 512)
   $title = $sb.ToString() -replace "`t", ' '
   if (-not $names.ContainsKey($fgPid)) {
+    if ($names.Count -ge 256) { $names.Clear() }
     $names[$fgPid] = ''
-    try { $names[$fgPid] = (Get-Process -Id $fgPid -ErrorAction Stop).ProcessName } catch {}
+    try {
+      $procObj = [Diagnostics.Process]::GetProcessById([int]$fgPid)
+      try { $names[$fgPid] = $procObj.ProcessName } finally { $procObj.Dispose() }
+    } catch {}
   }
   $fr = New-Object Fg+Rect
   [void][Fg]::GetWindowRect($hwnd, [ref]$fr)
@@ -464,14 +528,28 @@ while ($true) {
     }
   }
 
-  # "HITMAN`t<0|1>" when a Hitman game starts or quits (checked every 5s).
+  # "HITMAN`t<0|1>", "BIONIC`t<0|1>", and mic check (every 5s).
   if ($nowMs - $lastSlowMs -ge 5000) {
     $lastSlowMs = $nowMs
-    $h = [bool](Get-Process -Name $hitmanNames -ErrorAction SilentlyContinue)
+    $h = $false
+    foreach ($hn in $hitmanNames) {
+      $plist = [Diagnostics.Process]::GetProcessesByName($hn)
+      if ($plist.Length -gt 0) { $h = $true }
+      foreach ($p in $plist) { $p.Dispose() }
+      if ($h) { break }
+    }
     if ($h -ne $lastHitman) {
       [Console]::Out.WriteLine("HITMAN`t$([int]$h)")
       [Console]::Out.Flush()
       $lastHitman = $h
+    }
+    $bList = [Diagnostics.Process]::GetProcessesByName('Bionic')
+    $b = $bList.Length -gt 0
+    foreach ($p in $bList) { $p.Dispose() }
+    if ($b -ne $lastBionic) {
+      [Console]::Out.WriteLine("BIONIC`t$([int]$b)")
+      [Console]::Out.Flush()
+      $lastBionic = $b
     }
     # "MIC`t<0|1>": an app is using the microphone right now (a call, a stream).
     $mic = [bool](Get-ChildItem $micKey -Recurse -ErrorAction SilentlyContinue | Where-Object {
@@ -482,8 +560,13 @@ while ($true) {
       [Console]::Out.Flush()
       $lastMic = $mic
     }
+    if ($nowMs - $lastTrimMs -ge 300000) {
+      $lastTrimMs = $nowMs
+      [GC]::Collect()
+      [Fg]::TrimMemory()
+    }
   }
-  if ($nowMs - $lastMediaMs -ge 1000) {
+  if ($enableMedia -and ($nowMs - $lastMediaMs -ge 1500)) {
     $lastMediaMs = $nowMs
     $m = "MEDIA`t0"
     if ($media) {
@@ -516,5 +599,5 @@ while ($true) {
     }
   }
 
-  Start-Sleep -Milliseconds $(if ([Taskbar]::IsAutoHide) { 30 } else { 200 })
+  Start-Sleep -Milliseconds $(if ([Taskbar]::IsAutoHide) { 90 } else { 250 })
 }

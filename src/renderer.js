@@ -1914,7 +1914,7 @@ function applySeason() {
   for (const k of ['pumpkin', 'santa', 'party']) el.classList.toggle(`season-${k}`, k === seasonHat);
   el.classList.toggle('wear-cockade', season.cockade);
   updateHatClasses();
-  if (season.snow && !snowTimer) snowTimer = setInterval(snowflake, 380);
+  if (season.snow && !snowTimer) snowTimer = setInterval(snowflake, 1800);
   if (!season.snow && snowTimer) {
     clearInterval(snowTimer);
     snowTimer = null;
@@ -1923,7 +1923,7 @@ function applySeason() {
 }
 
 function snowflake() {
-  if (document.hidden) return;
+  if (document.hidden || (state === 'resting' && !dancing) || fx.querySelectorAll('.flake').length >= 4) return;
   const { min, max } = walkRange();
   const f = document.createElement('i');
   f.className = 'flake';
@@ -2035,6 +2035,7 @@ function updateGame(now = performance.now()) {
 window.claudetop.onGame((g) => {
   game = g;
   updateGame();
+  wakeTick();
 });
 
 // ---------- more sessions, more Claudes ----------
@@ -2125,7 +2126,25 @@ function makeBuddy(s) {
   node.style.setProperty('--clay', color);
   document.body.appendChild(node);
   const { min, max } = walkRange();
-  const b = { el: node, bubble: node.querySelector('.bubble'), x: min + Math.random() * (max - min), target: null, dir: 1, pauseUntil: 0, color, s, hover: false, hat: hatFor(s.id), line: null, lineUntil: 0 };
+  const b = {
+    el: node,
+    bubble: node.querySelector('.bubble'),
+    sprite: node.querySelector('.sprite'),
+    x: min + Math.random() * (max - min),
+    target: null,
+    dir: 1,
+    pauseUntil: 0,
+    color,
+    s,
+    hover: false,
+    hat: hatFor(s.id),
+    line: null,
+    lineUntil: 0,
+    lastFlip: null,
+    lastMoving: null,
+    lastLeft: '',
+    lastBottom: '',
+  };
   dressBuddy(b);
   let lastWheel = 0;
   node.addEventListener('wheel', (e) => {
@@ -2160,6 +2179,7 @@ function makeBuddy(s) {
 
 function moveBuddies(t, dt) {
   const { min, max } = walkRange();
+  let anyMoving = false;
   for (const b of buddies.values()) {
     b.x = Math.max(min, Math.min(max, b.x));
     let moving = false;
@@ -2173,13 +2193,30 @@ function moveBuddies(t, dt) {
         b.dir = Math.sign(d);
         b.x += b.dir * Math.min(Math.abs(d), 55 * dt);
         moving = true;
+        anyMoving = true;
       }
     }
-    b.el.classList.toggle('walking', moving);
-    b.el.querySelector('.sprite').classList.toggle('flip', b.dir < 0);
-    b.el.style.left = `${Math.round(b.x)}px`;
-    b.el.style.bottom = `${4 + groundAt(b.x, -Infinity)}px`;
+    if (moving !== b.lastMoving) {
+      b.lastMoving = moving;
+      b.el.classList.toggle('walking', moving);
+    }
+    const flip = b.dir < 0;
+    if (flip !== b.lastFlip) {
+      b.lastFlip = flip;
+      (b.sprite || b.el.querySelector('.sprite')).classList.toggle('flip', flip);
+    }
+    const leftStr = `${Math.round(b.x)}px`;
+    if (leftStr !== b.lastLeft) {
+      b.lastLeft = leftStr;
+      b.el.style.left = leftStr;
+    }
+    const botStr = `${4 + groundAt(b.x, -Infinity)}px`;
+    if (botStr !== b.lastBottom) {
+      b.lastBottom = botStr;
+      b.el.style.bottom = botStr;
+    }
   }
+  return anyMoving;
 }
 
 // ---------- click: jump to active AI agent ----------
@@ -2909,27 +2946,65 @@ const REPORTS_RECT = window.claudetop.platform === 'linux' || window.claudetop.p
 let lastRectSent = 0;
 
 let last = performance.now();
+let rafId = null;
+let tickTimer = null;
+let lastDomLeft = '';
+let lastDomBottom = '';
+let lastDomClip = '';
+let lastDomRot = '';
+let lastSpriteTf = '';
+let lastFlip = null;
+
+function scheduleTick(immediate = true, delayMs = 250) {
+  if (rafId !== null) cancelAnimationFrame(rafId);
+  if (tickTimer !== null) {
+    clearTimeout(tickTimer);
+    tickTimer = null;
+  }
+  if (immediate) {
+    rafId = requestAnimationFrame((ts) => {
+      rafId = null;
+      tick(ts);
+    });
+  } else {
+    rafId = null;
+    tickTimer = setTimeout(() => {
+      tickTimer = null;
+      scheduleTick(true);
+    }, delayMs);
+  }
+}
+
+function wakeTick() {
+  if (rafId === null) scheduleTick(true);
+}
+
 function tick(t) {
   const dt = Math.min(0.1, (t - last) / 1000);
   last = t;
 
+  let layoutLerping = false;
   if (layout && layout.segments) {
     const k = 1 - Math.exp(-45 * dt);
     for (const s of layout.segments) {
       if (s.targetGround !== undefined && s.ground !== s.targetGround) {
         const diff = s.targetGround - s.ground;
         s.ground = Math.abs(diff) < 0.25 ? s.targetGround : s.ground + diff * k;
+        if (s.ground !== s.targetGround) layoutLerping = true;
       }
     }
     if (layout.home && layout.home.targetGround !== undefined && layout.home.ground !== layout.home.targetGround) {
       const diff = layout.home.targetGround - layout.home.ground;
       layout.home.ground = Math.abs(diff) < 0.25 ? layout.home.targetGround : layout.home.ground + diff * k;
+      if (layout.home.ground !== layout.home.targetGround) layoutLerping = true;
     }
   }
 
   const h = home();
   if (walker.x === null) walker.x = h.left + (config.fixedX ?? (h.right - h.left - WIDTH) / 2);
 
+  let curSpeed = 0;
+  let moving = false;
   // During a lock-in move the choreography steers; otherwise walk as usual.
   if (!puppet) {
     if (walker.edge !== 0 && (!config.spiderWalk || config.mode !== 'walk' || tv || gaming || crying || scene)) {
@@ -2944,8 +3019,7 @@ function tick(t) {
     const { min, max } = walkRange();
     if (walker.edge === 0 && !walker.corner) walker.x = Math.max(min, Math.min(max, walker.x));
 
-    const speed = speedFor();
-    let moving = false;
+    const speed = (curSpeed = speedFor());
     if (walker.corner) {
       const p = Math.min(1, (t - walker.corner.t0) / walker.corner.ms);
       const e = p * (2 - p);
@@ -2969,13 +3043,13 @@ function tick(t) {
       if (canSpider()) {
         if (!walker.edgeTarget) pickTarget();
         if (puppet) {
-          requestAnimationFrame(tick);
+          scheduleTick(true);
           return;
         }
         if (walker.edge === 0 && !dancing && TRAVEL[config.hat] && walker.on === null && !panicking && !dragging && walker.target !== null && Math.abs(walker.target - walker.x) > DIG_MIN_TRIP) {
           walker.edgeTarget = null;
           TRAVEL[config.hat](walker.target);
-          requestAnimationFrame(tick);
+          scheduleTick(true);
           return;
         }
         const et = walker.edgeTarget;
@@ -3040,13 +3114,13 @@ function tick(t) {
       } else {
         if (walker.target === null) pickTarget();
         if (puppet) {
-          requestAnimationFrame(tick); // off on a jump
+          scheduleTick(true); // off on a jump
           return;
         }
         // The hats' ways of travelling (digging, flying...) start from the floor.
         if (!dancing && TRAVEL[config.hat] && walker.on === null && !panicking && !dragging && Math.abs(walker.target - walker.x) > DIG_MIN_TRIP) {
           TRAVEL[config.hat](walker.target);
-          requestAnimationFrame(tick);
+          scheduleTick(true);
           return;
         }
         const delta = walker.target - walker.x;
@@ -3126,13 +3200,17 @@ function tick(t) {
 
   if (tv && !tv.flying) placeTv();
   placeBanner();
-  sprite.classList.toggle('flip', walker.dir < 0);
-  if (walker.spiderRot) {
-    sprite.style.transform = `rotate(${walker.spiderRot}deg)${walker.dir < 0 ? ' scaleX(-1)' : ''}`;
-  } else {
-    sprite.style.transform = '';
+  const wantFlip = walker.dir < 0;
+  if (wantFlip !== lastFlip) {
+    lastFlip = wantFlip;
+    sprite.classList.toggle('flip', wantFlip);
   }
-  el.style.left = `${Math.round(walker.x)}px`;
+  const nextSpriteTf = walker.spiderRot ? `rotate(${walker.spiderRot}deg)${wantFlip ? ' scaleX(-1)' : ''}` : '';
+  if (nextSpriteTf !== lastSpriteTf) {
+    lastSpriteTf = nextSpriteTf;
+    sprite.style.transform = nextSpriteTf;
+  }
+  let leftStr = `${Math.round(walker.x)}px`;
   let bottom;
   if (walker.corner) {
     bottom = (walker.y ?? 34) - 30;
@@ -3142,19 +3220,35 @@ function tick(t) {
     const pt = edgeAnchor(walker.edge, pos, b);
     walker.x = pt.cx - 48;
     walker.y = pt.cy;
-    el.style.left = `${Math.round(walker.x)}px`;
+    leftStr = `${Math.round(walker.x)}px`;
     bottom = pt.cy - 30;
   } else {
     bottom = walker.airBottom ?? 4 + floor - walker.sink;
   }
-  el.style.bottom = `${Math.round(bottom)}px`;
+  if (leftStr !== lastDomLeft) {
+    lastDomLeft = leftStr;
+    el.style.left = leftStr;
+  }
+  const bottomStr = `${Math.round(bottom)}px`;
+  if (bottomStr !== lastDomBottom) {
+    lastDomBottom = bottomStr;
+    el.style.bottom = bottomStr;
+  }
   // Digging: whatever is below the floor line is underground, so cut it off.
   const below = burrowing ? Math.max(0, 4 + ground - bottom) : 0;
-  el.style.clipPath = below > 0 ? `inset(-400px -400px ${below}px -400px)` : '';
-  el.style.transform = walker.rot ? `rotate(${walker.rot}deg)` : '';
-  moveBuddies(t, dt);
+  const clipStr = below > 0 ? `inset(-400px -400px ${below}px -400px)` : '';
+  if (clipStr !== lastDomClip) {
+    lastDomClip = clipStr;
+    el.style.clipPath = clipStr;
+  }
+  const rotStr = walker.rot ? `rotate(${walker.rot}deg)` : '';
+  if (rotStr !== lastDomRot) {
+    lastDomRot = rotStr;
+    el.style.transform = rotStr;
+  }
+  const buddiesMoving = moveBuddies(t, dt);
   // Linux can't forward mouse movement through the window, so tell main where Claude is.
-  if (REPORTS_RECT && t - lastRectSent > 80) {
+  if (REPORTS_RECT && t - lastRectSent > 100) {
     lastRectSent = t;
     const r = el.getBoundingClientRect();
     const hits = [r, ...[...buddies.values()].map((b) => b.el.getBoundingClientRect())];
@@ -3173,7 +3267,31 @@ function tick(t) {
     }
     window.claudetop.shape(rects);
   }
-  requestAnimationFrame(tick);
+  const active =
+    moving ||
+    !!walker.corner ||
+    walker.airBottom !== null ||
+    !!hop ||
+    !!fall ||
+    !!panicking ||
+    !!dragging ||
+    !!puppet ||
+    !!(tv && tv.flying) ||
+    layoutLerping ||
+    buddiesMoving ||
+    burrowing ||
+    walker.rot !== 0 ||
+    walker.sink !== 0 ||
+    (curSpeed > 0 && t >= walker.pauseUntil - 32);
+  if (active) {
+    // 30 FPS pacing keeps pixel-art movement smooth while halving compositor/CPU work; keep 60 FPS for hops/drops/drag.
+    const fullRate = !!hop || !!fall || !!dragging || !!puppet || !!(tv && tv.flying) || layoutLerping || !!walker.corner;
+    if (fullRate) scheduleTick(true);
+    else scheduleTick(false, 33);
+  } else {
+    const waitMs = curSpeed > 0 ? Math.min(250, Math.max(40, Math.floor(walker.pauseUntil - t))) : 250;
+    scheduleTick(false, waitMs);
+  }
 }
 
 // ---------- blinking ----------
@@ -3213,6 +3331,7 @@ el.addEventListener('mousedown', (e) => {
   };
   walker.target = null;
   el.classList.add('dragging');
+  wakeTick();
 });
 
 window.addEventListener('mousemove', (e) => {
@@ -3381,17 +3500,20 @@ window.claudetop.onConfig((cfg) => {
   updateDoing();
   renderInfo();
   maybeEnter();
+  wakeTick();
 });
 
 window.claudetop.onMedia((m) => {
   media = m;
   updateDance();
   updateTv();
+  wakeTick();
 });
 
 window.claudetop.onPlatforms((next) => {
   platforms = next.platforms || [];
   walls = next.walls || [];
+  wakeTick();
 });
 
 window.claudetop.onLayout((next) => {
@@ -3412,6 +3534,7 @@ window.claudetop.onLayout((next) => {
       next.home = { ...next.home, ground: layout.home.ground, targetGround: next.home.ground };
     }
     layout = next;
+    wakeTick();
     return;
   }
   // Keep Claude on the same spot of the screen while the window moves or resizes.
@@ -3427,6 +3550,7 @@ window.claudetop.onLayout((next) => {
     walker.target = null;
   }
   maybeEnter();
+  wakeTick();
 });
 
 // On start-up Claude drops in from above instead of just appearing.
@@ -3462,15 +3586,20 @@ window.claudetop.onSessions((list) => {
   updateBuddies();
   updateDoing();
   if (hovering) renderInfo();
+  wakeTick();
 });
 
-window.claudetop.onLockIn(lockIn);
+window.claudetop.onLockIn((payload) => {
+  wakeTick();
+  return lockIn(payload);
+});
 
 window.claudetop.onFocus((f) => {
   if (f.title !== focus.title || f.pid !== focus.pid) lastActive = Date.now();
   focus = f;
   checkJealous();
   setState(computeState(Date.now()));
+  wakeTick();
 });
 
 setInterval(() => {
@@ -3487,9 +3616,10 @@ setInterval(() => {
   idleMoment();
   showAchievements();
   if (hovering) renderInfo();
+  if (speedFor() > 0 || walker.corner || walker.airBottom !== null || hop || fall) wakeTick();
 }, 500);
 setInterval(applySeason, 60 * 1000);
 
 el.classList.add(state);
 scheduleBlink();
-requestAnimationFrame(tick);
+scheduleTick(true);

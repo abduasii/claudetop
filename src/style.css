@@ -290,7 +290,7 @@ svg .eyes-happy rect { fill: var(--ink); }
   bottom: 0;
   font: 700 22px "Segoe UI Symbol", "Segoe UI", sans-serif;
   -webkit-text-stroke: 1px rgba(0, 0, 0, 0.55);
-  filter: drop-shadow(0 0 3px rgba(255, 255, 255, 0.35));
+  text-shadow: 0 0 3px rgba(255, 255, 255, 0.35);
   opacity: 0;
   animation: note 2.4s ease-out infinite;
 }
@@ -1082,8 +1082,8 @@ svg .cockade .ck-r { fill: #d32f2f; }
   top: -8px;
   width: 4px;
   height: 4px;
-  background: #fff;
-  box-shadow: 0 0 2px rgba(150, 190, 230, 0.9);
+  background: rgba(240, 248, 255, 0.92);
+  border-radius: 1px;
   pointer-events: none;
   animation: snowfall var(--t, 8s) linear forwards;
 }

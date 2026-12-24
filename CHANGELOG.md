@@ -10,6 +10,7 @@
 ### Changed
 - Listening to music (`dancing`) keeps Claude walking and climbing along all four edges when spider walk is enabled (or across the floor), dropping down to stay stationary at the bottom only while watching TV/movies.
 - Updated installer prompts, tray status, and session labels to cover all detected AI agents.
+- Reduced RAM, CPU, and disk footprint: lightweight precompiled C# Windows watcher (`src/focus-watch.cs`, falling back to `focus-watch.ps1`), on-demand Bionic watcher spawning only while Bionic runs, Electron in-process GPU & low-heap settings, smart idle tick pacing / throttled winter snow, and `en-US`-only packaged locales (`scripts/slim-pack.js`).
 
 ### Fixed
 - Windows auto-hide taskbar tracking (`Taskbar::Snapshot`) across mixed-DPI multi-monitor setups (`DISPLAY1`/`DISPLAY2`) and fullscreen states (`QUNS=5`) so Claude rises and lowers smoothly with the taskbar.

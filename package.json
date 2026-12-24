@@ -27,6 +27,8 @@
   "build": {
     "appId": "app.claudetop",
     "productName": "claudetop",
+    "electronLanguages": ["en-US"],
+    "afterPack": "scripts/slim-pack.js",
     "files": [
       "src/**",
       "hooks/**",

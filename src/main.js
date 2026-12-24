@@ -5,7 +5,8 @@ if (process.argv.includes('--claudetop-hook')) {
 }
 
 const { app, BrowserWindow, Menu, Tray, dialog, ipcMain, nativeImage, screen } = require('electron');
-const { spawn } = require('child_process');
+const { execFile, spawn } = require('child_process');
+const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -20,6 +21,16 @@ const IS_HYPRLAND = hypr.isHyprland;
 const IS_WSL = isLinux && /microsoft/i.test(os.release());
 const USE_SHAPE = IS_WSL || IS_HYPRLAND; // see the 'shape' message
 if (isLinux) app.commandLine.appendSwitch('enable-transparent-visuals');
+app.commandLine.appendSwitch('disable-gpu-shader-disk-cache');
+app.commandLine.appendSwitch('disk-cache-size', '1');
+app.commandLine.appendSwitch('media-cache-size', '1');
+app.commandLine.appendSwitch('num-raster-threads', '1');
+app.commandLine.appendSwitch('in-process-gpu');
+app.commandLine.appendSwitch('js-flags', '--max-old-space-size=48 --optimize-for-size');
+app.commandLine.appendSwitch(
+  'disable-features',
+  'MediaRouter,DialMediaRouteProvider,CastMediaRouteProvider,OptimizationHints,CalculateNativeWinOcclusion,Translate,BackForwardCache,SpareRendererForSitePerProcess',
+);
 
 const REPORT_JS = path.join(__dirname, '..', 'hooks', 'report.js');
 
@@ -266,8 +277,12 @@ function readSessions() {
 }
 
 let lastSessions = [];
+let lastSessionsJson = '';
 function pushSessions() {
   lastSessions = readSessions();
+  const json = JSON.stringify(lastSessions);
+  if (json === lastSessionsJson) return;
+  lastSessionsJson = json;
   if (win) win.webContents.send('sessions', lastSessions);
   if (bridge) bridge.update();
 }
@@ -278,10 +293,10 @@ function watchSessions() {
   try {
     fs.watch(SESSIONS_DIR, () => {
       clearTimeout(pending);
-      pending = setTimeout(pushSessions, 60);
+      pending = setTimeout(pushSessions, 80);
     });
   } catch {}
-  setInterval(pushSessions, 3000); // fallback in case a watch event is missed
+  setInterval(pushSessions, 5000); // fallback in case a watch event is missed
 }
 
 // ---------- foreground window ----------
@@ -310,30 +325,9 @@ function watchFocusLinux() {
   });
 }
 
-// Windows: a long-lived PowerShell helper reports which window is in front.
-function watchFocus() {
-  if (app.isQuitting) return;
-  if (isLinux) return watchFocusLinux();
-  if (process.platform !== 'win32') return;
-  // Passed inline so it works from inside the packaged app archive.
-  const script = fs
-    .readFileSync(path.join(__dirname, 'focus-watch.ps1'), 'utf8')
-    .replace('__LOCKIN__', config.lockIn ? '1' : '0')
-    .replace('__BLOCKLIST__', BLOCKLIST)
-    .replace('__BROWSERS__', BROWSERS.join(','))
-    .replace('__CMDFILE__', CMD_FILE)
-    .replace('__WINDOWS__', walksOnWindows() ? '1' : '0')
-    .replace('__OWNPID__', String(process.pid));
-  // The script is too long for a command line (32767 characters, base64 and UTF-16 make it
-  // about 2.7 times longer), so a tiny one reads it from stdin and runs it.
-  const bootstrap = '[Console]::InputEncoding = [Text.Encoding]::UTF8; & ([ScriptBlock]::Create([Console]::In.ReadToEnd()))';
-  const watcher = spawn(
-    'powershell.exe',
-    ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(bootstrap, 'utf16le').toString('base64')],
-    { windowsHide: true }
-  );
-  watcher.stdin.on('error', () => {});
-  watcher.stdin.end(script);
+// Windows: prefer a precompiled tiny .NET native watcher (~19 MB RAM, 0.1% CPU), falling back
+// to PowerShell if csc.exe / WinMetadata is unavailable.
+function attachWatcherLines(watcher) {
   focusWatcher = watcher;
   let buffered = '';
   watcher.stdout.setEncoding('utf8');
@@ -370,6 +364,10 @@ function watchFocus() {
         setHitman(line.split('\t')[1] === '1');
         continue;
       }
+      if (line.startsWith('BIONIC\t')) {
+        setBionic(line.split('\t')[1] === '1');
+        continue;
+      }
       if (line.startsWith('MEDIA\t')) {
         const [, playing, app, artist, title, album, type] = line.split('\t');
         media = { playing: playing === '1', app: app || '', artist: artist || '', title: title || '', album: album || '', type: type || '' };
@@ -394,6 +392,110 @@ function watchFocus() {
     focusWatcher = null;
     setTimeout(watchFocus, 2000);
   });
+}
+
+function spawnNativeFocusExe(exePath) {
+  const args = [
+    config.lockIn ? '1' : '0',
+    BLOCKLIST,
+    BROWSERS.join(','),
+    CMD_FILE,
+    walksOnWindows() ? '1' : '0',
+    String(process.pid),
+    config.dance !== 'off' || config.tv !== false ? '1' : '0',
+  ];
+  const watcher = spawn(exePath, args, { windowsHide: true });
+  attachWatcherLines(watcher);
+}
+
+function spawnPowerShellWatcher() {
+  const rawScript = fs.readFileSync(path.join(__dirname, 'focus-watch.ps1'), 'utf8');
+  const csStart = rawScript.indexOf('@"\n');
+  const csEnd = rawScript.indexOf('\n"@');
+  const csHash = crypto
+    .createHash('sha1')
+    .update(csStart >= 0 && csEnd > csStart ? rawScript.slice(csStart, csEnd) : rawScript)
+    .digest('hex')
+    .slice(0, 12);
+  const helperDll = path.join(app.getPath('userData'), `fw-${csHash}.dll`).replace(/'/g, "''");
+  const needMedia = config.dance !== 'off' || config.tv !== false;
+  // Passed inline so it works from inside the packaged app archive.
+  const script = rawScript
+    .replace('__LOCKIN__', config.lockIn ? '1' : '0')
+    .replace('__BLOCKLIST__', BLOCKLIST)
+    .replace('__BROWSERS__', BROWSERS.join(','))
+    .replace('__CMDFILE__', CMD_FILE)
+    .replace('__WINDOWS__', walksOnWindows() ? '1' : '0')
+    .replace('__OWNPID__', String(process.pid))
+    .replace('__HELPERDLL__', helperDll)
+    .replace('__MEDIA__', needMedia ? '1' : '0');
+  const bootstrap = '[Console]::InputEncoding = [Text.Encoding]::UTF8; & ([ScriptBlock]::Create([Console]::In.ReadToEnd()))';
+  const watcher = spawn(
+    'powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(bootstrap, 'utf16le').toString('base64')],
+    { windowsHide: true }
+  );
+  watcher.stdin.on('error', () => {});
+  watcher.stdin.end(script);
+  attachWatcherLines(watcher);
+}
+
+let compilingNativeWatcher = false;
+function watchFocus() {
+  if (app.isQuitting) return;
+  if (isLinux) return watchFocusLinux();
+  if (process.platform !== 'win32') return;
+  const csSrcPath = path.join(__dirname, 'focus-watch.cs');
+  const windir = process.env.SystemRoot || 'C:\\Windows';
+  const fx = path.join(windir, 'Microsoft.NET', 'Framework64', 'v4.0.30319');
+  const csc = path.join(fx, 'csc.exe');
+  const winmdMedia = path.join(windir, 'System32', 'WinMetadata', 'Windows.Media.winmd');
+  const winmdFound = path.join(windir, 'System32', 'WinMetadata', 'Windows.Foundation.winmd');
+  if (fs.existsSync(csSrcPath) && fs.existsSync(csc) && fs.existsSync(winmdMedia) && fs.existsSync(winmdFound)) {
+    const csCode = fs.readFileSync(csSrcPath, 'utf8');
+    const hash = crypto.createHash('sha1').update(csCode).digest('hex').slice(0, 12);
+    const ud = app.getPath('userData');
+    const exePath = path.join(ud, `fw-exe-${hash}.exe`);
+    if (fs.existsSync(exePath)) {
+      spawnNativeFocusExe(exePath);
+      return;
+    }
+    if (!compilingNativeWatcher) {
+      compilingNativeWatcher = true;
+      try {
+        for (const f of fs.readdirSync(ud)) {
+          if (/^fw-(?:exe-)?[0-9a-f]+\.(?:exe|dll|cs)$/i.test(f)) fs.rmSync(path.join(ud, f), { force: true });
+        }
+      } catch {}
+      const tmpCs = path.join(ud, `fw-${hash}.cs`);
+      fs.writeFileSync(tmpCs, csCode, 'utf8');
+      execFile(
+        csc,
+        [
+          '/nologo',
+          '/optimize+',
+          '/target:exe',
+          `/out:${exePath}`,
+          `/lib:${fx}`,
+          '/r:Accessibility.dll',
+          '/r:System.Runtime.dll',
+          `/r:${winmdMedia}`,
+          `/r:${winmdFound}`,
+          tmpCs,
+        ],
+        { windowsHide: true },
+        (err) => {
+          compilingNativeWatcher = false;
+          try { fs.rmSync(tmpCs, { force: true }); } catch {}
+          if (app.isQuitting || focusWatcher) return;
+          if (!err && fs.existsSync(exePath)) spawnNativeFocusExe(exePath);
+          else spawnPowerShellWatcher();
+        }
+      );
+      return;
+    }
+  }
+  spawnPowerShellWatcher();
 }
 
 // ---------- game mode ----------
@@ -825,6 +927,8 @@ function createWindow() {
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       autoplayPolicy: 'no-user-gesture-required', // the jingles play without a click first
+      spellcheck: false,
+      backgroundThrottling: true,
     },
   });
   win.setAlwaysOnTop(true, 'screen-saver');
@@ -1244,6 +1348,13 @@ function setMode(mode) {
 function setFlag(key, value) {
   config[key] = value;
   saveConfig();
+  if (key === 'dance' || key === 'tv') {
+    if (key === 'dance' && value === 'off' && config.tv === false || key === 'tv' && !value && config.dance === 'off') {
+      media = { playing: false, app: '', artist: '', title: '' };
+      if (win) win.webContents.send('media', media);
+    }
+    restartFocusWatcher();
+  }
   pushConfig();
 }
 
@@ -1406,6 +1517,22 @@ ipcMain.on('show-menu', () => {
 // ---------- Bionic SQLite watcher (external Node >=22 with node:sqlite) ----------
 let bionicWatcher = null;
 let bionicRetry = null;
+let bionicRunning = false;
+
+function cleanupBionicSessions() {
+  try {
+    for (const f of fs.readdirSync(SESSIONS_DIR)) {
+      if (/^bionic-.*\.json$/i.test(f)) fs.rmSync(path.join(SESSIONS_DIR, f), { force: true });
+    }
+  } catch {}
+}
+
+function setBionic(running) {
+  if (running === bionicRunning) return;
+  bionicRunning = running;
+  if (!running) cleanupBionicSessions();
+  syncBionicWatcher();
+}
 
 function resolveNodeExe() {
   const winDefault = path.join(process.env.ProgramFiles || 'C:\\Program Files', 'nodejs', 'node.exe');
@@ -1415,7 +1542,11 @@ function resolveNodeExe() {
 
 function syncBionicWatcher() {
   clearTimeout(bionicRetry);
-  const enabled = !app.isQuitting && hooksSetup.connectedAgentIds().includes('bionic') && fs.existsSync(hooksSetup.BIONIC_WATCH_DEST);
+  const enabled =
+    !app.isQuitting &&
+    (process.platform !== 'win32' || bionicRunning) &&
+    hooksSetup.connectedAgentIds().includes('bionic') &&
+    fs.existsSync(hooksSetup.BIONIC_WATCH_DEST);
   if (!enabled) {
     if (bionicWatcher) {
       const old = bionicWatcher;
@@ -1434,11 +1565,18 @@ function syncBionicWatcher() {
     child.on('exit', () => {
       if (bionicWatcher !== child) return;
       bionicWatcher = null;
-      if (!app.isQuitting && hooksSetup.connectedAgentIds().includes('bionic')) {
+      if (!app.isQuitting && (process.platform !== 'win32' || bionicRunning) && hooksSetup.connectedAgentIds().includes('bionic')) {
         bionicRetry = setTimeout(syncBionicWatcher, 5000);
       }
     });
   } catch {}
+}
+
+function pruneStartupCaches() {
+  const ud = app.getPath('userData');
+  for (const dir of ['GPUCache', 'DawnGraphiteCache', 'DawnWebGPUCache', 'Code Cache', 'Cache']) {
+    try { fs.rmSync(path.join(ud, dir), { recursive: true, force: true }); } catch {}
+  }
 }
 
 // ---------- lifecycle ----------
@@ -1446,6 +1584,7 @@ if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
   app.whenReady().then(() => {
+    pruneStartupCaches();
     loadConfig();
     if (app.isPackaged) {
       try { hooksSetup.refreshHooks(hookCommand()); } catch {}
@@ -1454,6 +1593,7 @@ if (!app.requestSingleInstanceLock()) {
     createWindow();
     const snoozeLeft = (config.soundsSnoozedUntil || 0) - Date.now();
     if (snoozeLeft > 0) snoozeTimer = setTimeout(rebuildMenus, snoozeLeft + 1000);
+    cleanupBionicSessions();
     watchSessions();
     watchFocus();
     syncBionicWatcher();
